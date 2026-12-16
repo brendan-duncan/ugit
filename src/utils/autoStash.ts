@@ -134,9 +134,10 @@ export async function pullWithAutoStash(git: GitAdapter, options: {
   onProgress?.('git stash push');
   const sha = await git.stashSaveStrict(message);
 
-  onProgress?.(`git pull origin ${branch}${rebase ? ' --rebase' : ''}`);
+  const upstream = await git.getBranchUpstream(branch);
+  onProgress?.(`git pull ${upstream.remote} ${upstream.branch}${rebase ? ' --rebase' : ''}`);
   try {
-    await git.pull('origin', branch, rebase);
+    await git.pull(upstream.remote, upstream.branch, rebase);
   } catch (pullError) {
     if (sha && await pullStopped(git)) {
       // Leave the stash alone: applying it onto a half-merged tree would tangle

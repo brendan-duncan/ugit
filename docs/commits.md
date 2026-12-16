@@ -108,7 +108,7 @@ Right-click on any commit for additional actions:
 ### Push a Tag
 
 1. Right-click on a commit with a tag
-2. Go to **Tags → Push 'tagname' to origin**
+2. Go to **Tags → Push 'tagname' to remote** (the current branch's push remote)
 
 ---
 

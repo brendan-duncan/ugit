@@ -247,9 +247,10 @@ export class SimpleGitAdapter extends GitAdapter {
     try {
       // One process counts every branch against its upstream, where a rev-list per
       // branch costs a process each - hundreds on a branch-heavy repository.
+      const defaultRemote = await this.getDefaultRemote();
       const out = await this.git.raw(['for-each-ref',
         '--format=%(refname)%09%(upstream:lstrip=2)%09%(upstream:track,nobracket)',
-        'refs/heads', 'refs/remotes/origin']);
+        'refs/heads', `refs/remotes/${defaultRemote}`]);
 
       const remoteBranches = new Set<string>();
       const withoutUpstream: string[] = [];
@@ -274,11 +275,11 @@ export class SimpleGitAdapter extends GitAdapter {
       }
 
       // Branches pushed without -u (ugit's own push among them) have no upstream,
-      // but are still compared with origin/<name> when that exists.
+      // but are still compared with <default remote>/<name> when that exists.
       await Promise.all(withoutUpstream
-        .filter(name => remoteBranches.has(`origin/${name}`))
+        .filter(name => remoteBranches.has(`${defaultRemote}/${name}`))
         .map(async name => {
-          const out = await this.git.raw(['rev-list', '--left-right', '--count', `${name}...origin/${name}`]);
+          const out = await this.git.raw(['rev-list', '--left-right', '--count', `${name}...${defaultRemote}/${name}`]);
           const [ahead, behind] = out.trim().split('\t').map(Number);
           if (ahead > 0 || behind > 0)
             result[name] = { ahead, behind };
@@ -362,19 +363,21 @@ export class SimpleGitAdapter extends GitAdapter {
     let idFetch: number;
     let idReset: number;
     try {
-      // Fetch latest from origin
-      idFetch = this._startCommand('git fetch origin --prune', startTime);
-      await this.git.fetch('origin', ['--prune']);
+      // The branch's upstream, which isn't always on origin.
+      const upstream = await this.getBranchUpstream(branch);
+      const target = `${upstream.remote}/${upstream.branch}`;
+
+      idFetch = this._startCommand(`git fetch ${upstream.remote} --prune`, startTime);
+      await this.git.fetch(upstream.remote, ['--prune']);
       this._endCommand(idFetch, startTime);
 
-      // Hard reset to origin/branch
-      idReset = this._startCommand(`git reset --hard origin/${branch}`, startTime);
-      await this.git.raw(['reset', '--hard', `origin/${branch}`]);
+      idReset = this._startCommand(`git reset --hard ${target}`, startTime);
+      await this.git.raw(['reset', '--hard', target]);
       this._endCommand(idReset, startTime);
     } catch (error) {
       this._endCommand(idFetch!, startTime);
       this._endCommand(idReset!, startTime);
-      console.error(`Error resetting to origin/${branch}:`, error);
+      console.error(`Error resetting ${branch} to its upstream:`, error);
       throw error;
     }
   }
@@ -649,6 +652,78 @@ export class SimpleGitAdapter extends GitAdapter {
     return { upstreams, remoteBranches };
   }
 
+  async getDefaultRemote(): Promise<string> {
+    try {
+      const remotes = (await this.git.raw(['remote'])).split('\n').map(name => name.trim()).filter(Boolean);
+      if (remotes.length === 0 || remotes.includes('origin'))
+        return 'origin';
+      return remotes[0];
+    } catch {
+      return 'origin';
+    }
+  }
+
+  async getBranchUpstream(branch: string): Promise<{ remote: string; branch: string }> {
+    try {
+      const out = (await this.git.raw(['for-each-ref',
+        '--format=%(upstream:remotename)%09%(upstream:remoteref)', `refs/heads/${branch}`])).trim();
+      const [remote, remoteRef] = out.split('\t');
+      if (remote && remoteRef?.startsWith('refs/heads/'))
+        return { remote, branch: remoteRef.slice('refs/heads/'.length) };
+    } catch {
+      // Fall through to the default remote.
+    }
+    return { remote: await this.getDefaultRemote(), branch };
+  }
+
+  async getPushRemote(branch: string): Promise<string> {
+    try {
+      const remote = (await this.git.raw(['for-each-ref', '--format=%(push:remotename)', `refs/heads/${branch}`])).trim();
+      if (remote)
+        return remote;
+    } catch {
+      // Fall through to the default remote.
+    }
+    return this.getDefaultRemote();
+  }
+
+  async getTrackedRemotes(): Promise<string[]> {
+    const remotes = new Set<string>([await this.getDefaultRemote()]);
+    try {
+      const out = await this.git.raw(['for-each-ref', '--format=%(upstream:remotename)', 'refs/heads']);
+      for (const line of out.split('\n')) {
+        const name = line.trim();
+        // '.' is a branch tracking another local branch, not a remote.
+        if (name && name !== '.')
+          remotes.add(name);
+      }
+    } catch {
+      // Just the default remote.
+    }
+    return [...remotes];
+  }
+
+  async getRemoteUrl(remote: string): Promise<string> {
+    try {
+      return (await this.git.raw(['remote', 'get-url', remote])).trim();
+    } catch {
+      return '';
+    }
+  }
+
+  async isRemoteBranch(name: string): Promise<boolean> {
+    if (!name.includes('/'))
+      return false;
+    try {
+      // A local branch can have a slash in its name too ('feature/x'); a local one wins.
+      const out = await this.git.raw(['for-each-ref', '--format=%(refname)', `refs/heads/${name}`, `refs/remotes/${name}`]);
+      const refs = out.split('\n').map(line => line.trim());
+      return refs.includes(`refs/remotes/${name}`) && !refs.includes(`refs/heads/${name}`);
+    } catch {
+      return name.startsWith('origin/');
+    }
+  }
+
   async fastForwardBranch(branchName: string): Promise<void> {
     const startTime = performance.now();
     let id = -1;
@@ -656,7 +731,9 @@ export class SimpleGitAdapter extends GitAdapter {
       const tracking = (await this.git.raw(['for-each-ref',
         '--format=%(upstream:remotename)%09%(upstream:remoteref)', `refs/heads/${branchName}`])).trim();
       const [remote, remoteRef] = tracking.split('\t');
-      const source = remote && remoteRef ? { remote, ref: remoteRef } : { remote: 'origin', ref: `refs/heads/${branchName}` };
+      const source = remote && remoteRef
+        ? { remote, ref: remoteRef }
+        : { remote: await this.getDefaultRemote(), ref: `refs/heads/${branchName}` };
 
       // `git pull` only ever updates the checked-out branch, merging into it -
       // asking it for another branch merges that branch into the current one.
@@ -1395,8 +1472,15 @@ export class SimpleGitAdapter extends GitAdapter {
       commit.tags = tagMap.get(commit.hash) || [];
     });
 
-    if (branchName.startsWith('origin/') || commits.length === 0)
+    if (commits.length === 0)
       return;
+
+    // A remote-tracking branch (on any remote) is by definition on its remote.
+    if (await this.isRemoteBranch(branchName)) {
+      for (const commit of commits)
+        commit.onOrigin = true;
+      return;
+    }
 
     // One rev-list for the whole page rather than a `git log` per commit.
     const unpushed = await this.getUnpushedCommits(branchName);
@@ -1405,7 +1489,7 @@ export class SimpleGitAdapter extends GitAdapter {
   }
 
   async getUnpushedCommits(branchName: string): Promise<Set<string> | null> {
-    // Same counterpart as getAllAheadBehind: the upstream, else origin/<name>.
+    // Same counterpart as getAllAheadBehind: the upstream, else <default remote>/<name>.
     let counterpart: string | null = null;
     try {
       const upstream = (await this.git.raw(['rev-parse', '--symbolic-full-name', `${branchName}@{upstream}`])).trim();
@@ -1415,7 +1499,7 @@ export class SimpleGitAdapter extends GitAdapter {
       // No upstream configured.
     }
     if (!counterpart) {
-      const ref = `refs/remotes/origin/${branchName}`;
+      const ref = `refs/remotes/${await this.getDefaultRemote()}/${branchName}`;
       // --quiet exits 1 with no output for a missing ref, which simple-git resolves.
       if ((await this.git.raw(['rev-parse', '--verify', '--quiet', ref]).catch(() => '')).trim())
         counterpart = ref;

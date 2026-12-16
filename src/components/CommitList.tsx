@@ -549,7 +549,7 @@ function CommitList({
                         </div>
                         <div className="context-menu-separator"></div>
                         <div className="context-menu-item" onClick={() => handleMenuAction('push-tag', tag)}>
-                          Push '{tag}' to origin...
+                          Push '{tag}' to remote...
                         </div>
                         {contextMenu.commit.tags.indexOf(tag) < contextMenu.commit.tags.length - 1 && (
                           <div className="context-menu-separator"></div>

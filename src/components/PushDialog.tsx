@@ -18,36 +18,40 @@ const PushDialog: React.FC<PushDialogProps> = ({ onClose, onPush, onPushMultiple
   const { settings, updateSetting } = useSettings();
   const [selectedBranch, setSelectedBranch] = useState<string>(currentBranch || '');
   const [remoteBranch, setRemoteBranch] = useState<string>(currentBranch || '');
-  // Each local branch's upstream on origin, and origin's branches, once loaded.
+  // The remote the selected branch pushes to - not always origin, a branch can
+  // live on a fork - and, once loaded, each local branch's upstream on that remote
+  // and the remote's branches.
+  const [remote, setRemote] = useState<string>('origin');
   const [upstreams, setUpstreams] = useState<Record<string, string>>({});
   const [remoteBranches, setRemoteBranches] = useState<string[]>([]);
   // Once the user picks a target themselves, loading upstreams mustn't override it.
   const [targetChosen, setTargetChosen] = useState(false);
 
-  // Where a branch goes by default: the origin branch it tracks, else the same name.
+  // Where a branch goes by default: the remote branch it tracks, else the same name.
   const defaultTarget = (branch: string): string => upstreams[branch] || branch;
 
   useEffect(() => {
     if (!gitAdapter)
       return;
     let cancelled = false;
-    gitAdapter.getPushTargets('origin')
-      .then(targets => {
-        if (cancelled)
-          return;
-        setUpstreams(targets.upstreams);
-        setRemoteBranches(targets.remoteBranches);
-      })
-      .catch(error => console.error('Error reading push targets:', error));
+    (async () => {
+      const pushRemote = await gitAdapter.getPushRemote(selectedBranch || currentBranch);
+      const targets = await gitAdapter.getPushTargets(pushRemote);
+      if (cancelled)
+        return;
+      setRemote(pushRemote);
+      setUpstreams(targets.upstreams);
+      setRemoteBranches(targets.remoteBranches);
+    })().catch(error => console.error('Error reading push targets:', error));
     return () => { cancelled = true; };
-  }, [gitAdapter]);
+  }, [gitAdapter, selectedBranch, currentBranch]);
 
   useEffect(() => {
     if (!targetChosen)
       setRemoteBranch(defaultTarget(selectedBranch));
   }, [upstreams, selectedBranch]);
 
-  // Every local branch name (pushing creates it if missing) plus what origin has.
+  // Every local branch name (pushing creates it if missing) plus what the remote has.
   const targetOptions = Array.from(new Set([...branches, ...remoteBranches, remoteBranch].filter(Boolean)))
     .sort((a, b) => a.localeCompare(b));
   const [pushAllTags, setPushAllTags] = useState<boolean>(false);
@@ -112,7 +116,7 @@ const PushDialog: React.FC<PushDialogProps> = ({ onClose, onPush, onPushMultiple
 
           {multiple ? (
             <div className="dialog-field">
-              <label>Branches (each to its upstream on origin, else the same name):</label>
+              <label>Branches (each to its upstream, else the same name):</label>
               <div className="push-branch-list">
                 {branches.map((branch) => (
                   <label key={branch} className="push-branch-item">
@@ -123,7 +127,7 @@ const PushDialog: React.FC<PushDialogProps> = ({ onClose, onPush, onPushMultiple
                       onChange={() => toggleBranch(branch)}
                     />
                     <span>{branch}</span>
-                    {defaultTarget(branch) !== branch && <span className="push-branch-target">→ origin/{defaultTarget(branch)}</span>}
+                    {defaultTarget(branch) !== branch && <span className="push-branch-target">→ {defaultTarget(branch)}</span>}
                     {branch === currentBranch && <span className="push-branch-current">current</span>}
                   </label>
                 ))}
@@ -163,7 +167,7 @@ const PushDialog: React.FC<PushDialogProps> = ({ onClose, onPush, onPushMultiple
             >
               {targetOptions.map((branch) => (
                 <option key={branch} value={branch}>
-                  origin/{branch}{branch === upstreams[selectedBranch] ? ' (upstream)' : ''}
+                  {remote}/{branch}{branch === upstreams[selectedBranch] ? ' (upstream)' : ''}
                 </option>
               ))}
             </select>

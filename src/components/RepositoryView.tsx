@@ -274,7 +274,7 @@ function RepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshSigna
       return;
 
     for (const branchName of cachedBranches) {
-      if (branchName.startsWith('origin/'))
+      if (await git.isRemoteBranch(branchName))
         continue;
 
       const entry = branchCommitsCache.current.get(branchName);
@@ -615,22 +615,28 @@ function RepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshSigna
 
         // Every branch some local branch follows, in one round trip, so behind
         // counts stay current for all of them and not only the checked-out one.
-        const tracked = await gitAdapter.getTrackedRemoteBranches('origin');
-        const names = Object.keys(tracked);
-        const remoteHeads = names.length > 0 ? await gitAdapter.getRemoteHeads('origin', names) : {};
-        if (cancelled)
-          return;
-
-        // Fetch only the branches that moved, not every ref: a full fetch on a
-        // repository with thousands of refs is not free. A branch deleted on the
-        // remote is left for an explicit Fetch, whose --prune handles it.
-        const moved = names.filter(name => remoteHeads[name] && remoteHeads[name] !== tracked[name]);
-        if (moved.length > 0) {
-          const startedAt = Date.now();
-          if (await gitAdapter.fetchIfIdle('origin', moved))
-            lastFetchDurationMs = Date.now() - startedAt;
+        // Each remote some branch tracks, not only origin: a branch on a fork
+        // has its upstream there.
+        for (const remote of await gitAdapter.getTrackedRemotes()) {
+          const tracked = await gitAdapter.getTrackedRemoteBranches(remote);
+          const names = Object.keys(tracked);
+          if (names.length === 0)
+            continue;
+          const remoteHeads = await gitAdapter.getRemoteHeads(remote, names);
           if (cancelled)
             return;
+
+          // Fetch only the branches that moved, not every ref: a full fetch on a
+          // repository with thousands of refs is not free. A branch deleted on the
+          // remote is left for an explicit Fetch, whose --prune handles it.
+          const moved = names.filter(name => remoteHeads[name] && remoteHeads[name] !== tracked[name]);
+          if (moved.length > 0) {
+            const startedAt = Date.now();
+            if (await gitAdapter.fetchIfIdle(remote, moved))
+              lastFetchDurationMs = Date.now() - startedAt;
+            if (cancelled)
+              return;
+          }
         }
 
         consecutiveFailures = 0;
@@ -643,7 +649,7 @@ function RepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshSigna
         // with nothing shown to the user.
         console.error('Remote status check failed:', error);
         if (!cancelled)
-          setRemoteStatusError((error as Error).message || 'Could not reach origin');
+          setRemoteStatusError((error as Error).message || 'Could not reach the remote');
       } finally {
         remoteFetchInFlight.current = false;
         if (!cancelled)
@@ -710,11 +716,14 @@ function RepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshSigna
 
     try {
       setIsBusy(true);
-      setBusyMessage('git fetch origin --tags --prune');
       // --tags belongs here rather than on Refresh, which no longer touches the
       // network. git already fetches tags reachable from the refs it downloads, so
-      // this only adds the ones that aren't.
-      await gitAdapter.fetch('origin', ['--tags', '--prune']);
+      // this only adds the ones that aren't. Every tracked remote, so branches on a
+      // fork are brought up to date too.
+      for (const remote of await gitAdapter.getTrackedRemotes()) {
+        setBusyMessage(`git fetch ${remote} --tags --prune`);
+        await gitAdapter.fetch(remote, ['--tags', '--prune']);
+      }
       setBusyMessage('Updating branch status...');
       await updateCachedCommitsOriginStatus();
       setCommitViewReloadKey(key => key + 1);
@@ -837,8 +846,10 @@ function RepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshSigna
             `A copy stays in the stash "${result.pending.message}" until they're resolved.`, 'Stash Conflicts');
         }
       } else {
-        setBusyMessage(`git pull origin ${branch}${rebase ? ' --rebase' : ''}`);
-        await gitAdapter.pull('origin', branch, rebase);
+        // The branch's upstream: a branch on a fork must not pull from origin.
+        const upstream = await gitAdapter.getBranchUpstream(branch);
+        setBusyMessage(`git pull ${upstream.remote} ${upstream.branch}${rebase ? ' --rebase' : ''}`);
+        await gitAdapter.pull(upstream.remote, upstream.branch, rebase);
       }
       clearBranchCache(branch);
       await reloadAfterCommand();
@@ -859,7 +870,7 @@ function RepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshSigna
   // locally, so these stay stale indefinitely until someone forces them - offer that
   // here rather than printing the git command and leaving the user to run it in a
   // terminal. Only the conflicting tags are touched; local-only tags are left alone.
-  const confirmAndSyncTags = useCallback(async (lead: string, conflicting: string[]) => {
+  const confirmAndSyncTags = useCallback(async (lead: string, conflicting: string[], remote: string) => {
     if (!gitAdapter)
       return;
 
@@ -869,18 +880,18 @@ function RepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshSigna
     const confirmed = await showConfirm(
       `${lead}\n${shown}${rest > 0 ? `, and ${rest} more` : ''}\n\n` +
       `Reset ${one ? 'that local tag' : 'those local tags'} to the commit${one ? '' : 's'} ` +
-      `origin has? To overwrite the tag${one ? '' : 's'} on origin instead, run ` +
-      `'git push origin --tags --force'.`,
+      `${remote} has? To overwrite the tag${one ? '' : 's'} on ${remote} instead, run ` +
+      `'git push ${remote} --tags --force'.`,
       'Tags Out of Sync');
     if (!confirmed)
       return;
 
     try {
-      setBusyMessage(`git fetch origin --force ${conflicting.length} tag${one ? '' : 's'}`);
-      await gitAdapter.syncTags('origin', conflicting);
+      setBusyMessage(`git fetch ${remote} --force ${conflicting.length} tag${one ? '' : 's'}`);
+      await gitAdapter.syncTags(remote, conflicting);
       await reloadAfterCommand();
       setCommitViewReloadKey(key => key + 1);
-      showAlert(`Reset ${conflicting.length} local tag${one ? '' : 's'} to origin.`, 'Sync Tags');
+      showAlert(`Reset ${conflicting.length} local tag${one ? '' : 's'} to ${remote}.`, 'Sync Tags');
     } catch (error) {
       // Reported on its own: a push that succeeded shouldn't be retitled as a failure
       // because the follow-up sync went wrong.
@@ -896,26 +907,36 @@ function RepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshSigna
 
     try {
       setIsBusy(true);
-      setBusyMessage(`git push origin ${targets.length} branches`);
-      // One push with several refspecs, so the remote is contacted once.
-      await gitAdapter.push('origin', targets.map(({ branch, remoteBranch }) => `${branch}:${remoteBranch}`));
+      // Each branch goes to its own push remote - branches can live on different
+      // forks. One push per remote, with several refspecs, so each is contacted once.
+      const byRemote = new Map<string, string[]>();
+      for (const { branch, remoteBranch } of targets) {
+        const remote = await gitAdapter.getPushRemote(branch);
+        byRemote.set(remote, [...(byRemote.get(remote) ?? []), `${branch}:${remoteBranch}`]);
+      }
+      for (const [remote, refspecs] of byRemote) {
+        setBusyMessage(`git push ${remote} ${refspecs.length} branch${refspecs.length === 1 ? '' : 'es'}`);
+        await gitAdapter.push(remote, refspecs);
+      }
 
       if (pushAllTags) {
-        setBusyMessage('git ls-remote --tags origin');
-        const tags = await gitAdapter.compareTags('origin');
-        if (tags.toPush.length > 0) {
-          setBusyMessage(`git push origin ${tags.toPush.length} tag${tags.toPush.length === 1 ? '' : 's'}`);
-          await gitAdapter.pushTags('origin', tags.toPush);
-        }
-        if (tags.conflicting.length > 0) {
-          const one = tags.conflicting.length === 1;
-          await confirmAndSyncTags(
-            `Pushed ${targets.length} branches.
+        for (const remote of byRemote.keys()) {
+          setBusyMessage(`git ls-remote --tags ${remote}`);
+          const tags = await gitAdapter.compareTags(remote);
+          if (tags.toPush.length > 0) {
+            setBusyMessage(`git push ${remote} ${tags.toPush.length} tag${tags.toPush.length === 1 ? '' : 's'}`);
+            await gitAdapter.pushTags(remote, tags.toPush);
+          }
+          if (tags.conflicting.length > 0) {
+            const one = tags.conflicting.length === 1;
+            await confirmAndSyncTags(
+              `Pushed ${targets.length} branches.
 
 ` +
-            `${tags.conflicting.length} tag${one ? '' : 's'} not pushed because origin ` +
-            `already has ${one ? 'it' : 'them'} at a different commit:`,
-            tags.conflicting);
+              `${tags.conflicting.length} tag${one ? '' : 's'} not pushed because ${remote} ` +
+              `already has ${one ? 'it' : 'them'} at a different commit:`,
+              tags.conflicting, remote);
+          }
         }
       }
 
@@ -938,8 +959,9 @@ function RepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshSigna
       // The branch and the tags are pushed as separate commands. Combining them into
       // 'git push <branch> --tags' makes git exit non-zero when any single tag is
       // rejected, which reports the whole push as failed even though the branch went up.
-      setBusyMessage(`git push origin ${branch}:${remoteBranch}`);
-      const pushOutput = await gitAdapter.push('origin', `${branch}:${remoteBranch}`);
+      const remote = await gitAdapter.getPushRemote(branch);
+      setBusyMessage(`git push ${remote} ${branch}:${remoteBranch}`);
+      const pushOutput = await gitAdapter.push(remote, `${branch}:${remoteBranch}`);
 
       const prUrlMatch = pushOutput.match(/https?:\/\/[^\s\)]+\/pull\/new\/[^\s\)]+/);
       if (prUrlMatch) {
@@ -947,12 +969,12 @@ function RepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshSigna
       }
 
       if (pushAllTags) {
-        setBusyMessage('git ls-remote --tags origin');
-        const tags = await gitAdapter.compareTags('origin');
+        setBusyMessage(`git ls-remote --tags ${remote}`);
+        const tags = await gitAdapter.compareTags(remote);
 
         if (tags.toPush.length > 0) {
-          setBusyMessage(`git push origin ${tags.toPush.length} tag${tags.toPush.length === 1 ? '' : 's'}`);
-          await gitAdapter.pushTags('origin', tags.toPush);
+          setBusyMessage(`git push ${remote} ${tags.toPush.length} tag${tags.toPush.length === 1 ? '' : 's'}`);
+          await gitAdapter.pushTags(remote, tags.toPush);
         }
 
         // Tags origin already has at a different commit can't be pushed without
@@ -960,10 +982,10 @@ function RepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshSigna
         if (tags.conflicting.length > 0) {
           const one = tags.conflicting.length === 1;
           await confirmAndSyncTags(
-            `Pushed ${branch} to origin/${remoteBranch}.\n\n` +
-            `${tags.conflicting.length} tag${one ? '' : 's'} not pushed because origin ` +
+            `Pushed ${branch} to ${remote}/${remoteBranch}.\n\n` +
+            `${tags.conflicting.length} tag${one ? '' : 's'} not pushed because ${remote} ` +
             `already has ${one ? 'it' : 'them'} at a different commit:`,
-            tags.conflicting);
+            tags.conflicting, remote);
         }
       }
 
@@ -989,8 +1011,10 @@ function RepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshSigna
 
     try {
       setIsBusy(true);
-      setBusyMessage('git ls-remote --tags origin');
-      const tags = await gitAdapter.compareTags('origin');
+      // The current branch's push remote, which isn't always origin.
+      const remote = await gitAdapter.getPushRemote(currentBranch);
+      setBusyMessage(`git ls-remote --tags ${remote}`);
+      const tags = await gitAdapter.compareTags(remote);
 
       if (tags.toPush.length === 0) {
         // Nothing to publish, but tags that differ from origin are exactly the case
@@ -1000,10 +1024,10 @@ function RepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshSigna
           const one = tags.conflicting.length === 1;
           await confirmAndSyncTags(
             `No new tags to push. ${tags.conflicting.length} local tag${one ? '' : 's'} ` +
-            `differ${one ? 's' : ''} from origin:`,
-            tags.conflicting);
+            `differ${one ? 's' : ''} from ${remote}:`,
+            tags.conflicting, remote);
         } else {
-          showAlert('All local tags are already on origin.', 'Push Tags');
+          showAlert(`All local tags are already on ${remote}.`, 'Push Tags');
         }
         return;
       }
@@ -1013,26 +1037,26 @@ function RepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshSigna
       const shownToPush = tags.toPush.slice(0, 10).join(', ');
       const restToPush = tags.toPush.length - 10;
       const confirmed = await showConfirm(
-        `Push ${tags.toPush.length} tag${tags.toPush.length === 1 ? '' : 's'} to origin?\n\n` +
+        `Push ${tags.toPush.length} tag${tags.toPush.length === 1 ? '' : 's'} to ${remote}?\n\n` +
         `${shownToPush}${restToPush > 0 ? `, and ${restToPush} more` : ''}`,
         'Push Tags');
       if (!confirmed)
         return;
 
-      setBusyMessage(`git push origin ${tags.toPush.length} tag${tags.toPush.length === 1 ? '' : 's'}`);
-      await gitAdapter.pushTags('origin', tags.toPush);
+      setBusyMessage(`git push ${remote} ${tags.toPush.length} tag${tags.toPush.length === 1 ? '' : 's'}`);
+      await gitAdapter.pushTags(remote, tags.toPush);
 
       // Tags origin already has at a different commit can't be pushed without
       // overwriting the remote tag, so skip them and offer the other direction.
       if (tags.conflicting.length > 0) {
         const one = tags.conflicting.length === 1;
         await confirmAndSyncTags(
-          `Pushed ${tags.toPush.length} tag${tags.toPush.length === 1 ? '' : 's'} to origin.\n\n` +
-          `${tags.conflicting.length} tag${one ? '' : 's'} not pushed because origin ` +
+          `Pushed ${tags.toPush.length} tag${tags.toPush.length === 1 ? '' : 's'} to ${remote}.\n\n` +
+          `${tags.conflicting.length} tag${one ? '' : 's'} not pushed because ${remote} ` +
           `already has ${one ? 'it' : 'them'} at a different commit:`,
-          tags.conflicting);
+          tags.conflicting, remote);
       } else {
-        showAlert(`Pushed ${tags.toPush.length} tag${tags.toPush.length === 1 ? '' : 's'} to origin.`, 'Push Tags');
+        showAlert(`Pushed ${tags.toPush.length} tag${tags.toPush.length === 1 ? '' : 's'} to ${remote}.`, 'Push Tags');
       }
     } catch (error) {
       console.error('Error pushing tags:', error);
@@ -1041,7 +1065,7 @@ function RepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshSigna
       setIsBusy(false);
       setBusyMessage('');
     }
-  }, [gitAdapter, confirmAndSyncTags, showAlert, showConfirm, setErrorWithDialog]);
+  }, [gitAdapter, currentBranch, confirmAndSyncTags, showAlert, showConfirm, setErrorWithDialog]);
 
   // The other direction of Push Tags. Git never updates a tag it already has on a
   // plain fetch, so once a tag is moved or recreated on the remote the local copy
@@ -1052,16 +1076,18 @@ function RepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshSigna
 
     try {
       setIsBusy(true);
-      setBusyMessage('git ls-remote --tags origin');
-      const tags = await gitAdapter.compareTags('origin');
+      // The remote the current branch pulls from, which isn't always origin.
+      const { remote } = await gitAdapter.getBranchUpstream(currentBranch);
+      setBusyMessage(`git ls-remote --tags ${remote}`);
+      const tags = await gitAdapter.compareTags(remote);
 
       if (tags.conflicting.length === 0) {
         const unpushed = tags.toPush.length;
         showAlert(unpushed > 0
-          ? `Every tag origin has matches your local copy. ${unpushed} local ` +
+          ? `Every tag ${remote} has matches your local copy. ${unpushed} local ` +
             `tag${unpushed === 1 ? '' : 's'} ${unpushed === 1 ? 'is' : 'are'} not on ` +
-            `origin - use Push Tags to publish ${unpushed === 1 ? 'it' : 'them'}.`
-          : 'All local tags already match origin.',
+            `${remote} - use Push Tags to publish ${unpushed === 1 ? 'it' : 'them'}.`
+          : `All local tags already match ${remote}.`,
           'Sync Tags');
         return;
       }
@@ -1069,8 +1095,8 @@ function RepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshSigna
       const one = tags.conflicting.length === 1;
       await confirmAndSyncTags(
         `${tags.conflicting.length} local tag${one ? '' : 's'} point${one ? 's' : ''} at a ` +
-        `different commit than origin:`,
-        tags.conflicting);
+        `different commit than ${remote}:`,
+        tags.conflicting, remote);
     } catch (error) {
       console.error('Error comparing tags:', error);
       setErrorWithDialog(`Sync tags failed: ${(error as Error).message}`);
@@ -1078,7 +1104,7 @@ function RepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshSigna
       setIsBusy(false);
       setBusyMessage('');
     }
-  }, [gitAdapter, confirmAndSyncTags, showAlert, setErrorWithDialog]);
+  }, [gitAdapter, currentBranch, confirmAndSyncTags, showAlert, setErrorWithDialog]);
 
   const performBranchSwitch = useCallback(async (branchName: string, skipBusyManagement = false) => {
     if (!gitAdapter)
@@ -1313,12 +1339,15 @@ function RepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshSigna
         return;
       }
 
+      // Read where the branch lives before deleting it: -D drops its tracking config.
+      const upstream = deleteRemote ? await gitAdapter.getBranchUpstream(branchName) : null;
+
       setBusyMessage(`git branch -D ${branchName}`);
       await gitAdapter.raw(['branch', '-D', branchName]);
 
-      if (deleteRemote) {
-        setBusyMessage(`git push origin --delete ${branchName}`);
-        await gitAdapter.raw(['push', 'origin', '--delete', branchName]);
+      if (upstream) {
+        setBusyMessage(`git push ${upstream.remote} --delete ${upstream.branch}`);
+        await gitAdapter.raw(['push', upstream.remote, '--delete', upstream.branch]);
       }
 
       await reloadAfterCommand();
@@ -1520,13 +1549,14 @@ function RepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshSigna
 
     try {
       setIsBusy(true);
-      setBusyMessage(`git reset --hard origin/${currentBranch}`);
+      const upstream = await gitAdapter.getBranchUpstream(currentBranch);
+      setBusyMessage(`git reset --hard ${upstream.remote}/${upstream.branch}`);
       await gitAdapter.resetToOrigin(currentBranch);
       clearBranchCache();
       await reloadAfterCommand();
     } catch (error) {
-      console.error('Error resetting to origin:', error);
-      setErrorWithDialog(`Reset to origin failed: ${(error as Error).message}`);
+      console.error('Error resetting to upstream:', error);
+      setErrorWithDialog(`Reset to upstream failed: ${(error as Error).message}`);
     } finally {
       setIsBusy(false);
       setBusyMessage('');
@@ -1593,6 +1623,16 @@ function RepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshSigna
     }
   }, []);
 
+  // The web URL of the remote a branch lives on (its upstream, not always origin)
+  // and the branch's name there.
+  const branchWebTarget = useCallback(async (branchName: string): Promise<{ url: string; branch: string } | null> => {
+    if (!gitAdapter)
+      return originUrl ? { url: convertGitSshToHttps(originUrl), branch: branchName } : null;
+    const upstream = await gitAdapter.getBranchUpstream(branchName);
+    const remoteUrl = await gitAdapter.getRemoteUrl(upstream.remote) || originUrl;
+    return remoteUrl ? { url: convertGitSshToHttps(remoteUrl), branch: upstream.branch } : null;
+  }, [gitAdapter, originUrl]);
+
   const handleBranchContextMenu = useCallback(async (action: string, branchName: string) => {
     if (await runMenuCustomAction(action, { branchName }))
       return;
@@ -1641,26 +1681,29 @@ function RepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshSigna
       case 'copy-branch-name':
         navigator.clipboard.writeText(branchName);
         break;
-      case 'open-remote-url':
-        if (originUrl) {
-          shell.openExternal(`${convertGitSshToHttps(originUrl)}/commits/${branchName}`);
-        }
+      case 'open-remote-url': {
+        const target = await branchWebTarget(branchName);
+        if (target)
+          shell.openExternal(`${target.url}/commits/${target.branch}`);
         break;
+      }
       case 'create-pr':
         setPullRequestBranch(branchName);
         break;
-      case 'open-pr':
-        if (originUrl) {
-          shell.openExternal(`${convertGitSshToHttps(originUrl)}/compare/${branchName}?expand=1`);
-        }
+      case 'open-pr': {
+        const target = await branchWebTarget(branchName);
+        if (target)
+          shell.openExternal(`${target.url}/compare/${target.branch}?expand=1`);
         break;
-      case 'open-branch-compare':
-        if (originUrl) {
-          shell.openExternal(`${convertGitSshToHttps(originUrl)}/compare/${branchName}`);
-        }
+      }
+      case 'open-branch-compare': {
+        const target = await branchWebTarget(branchName);
+        if (target)
+          shell.openExternal(`${target.url}/compare/${target.branch}`);
         break;
+      }
     }
-  }, [gitAdapter, currentBranch, originUrl, handleBranchSwitch, handleFastForwardBranch, showPullDialog,
+  }, [gitAdapter, currentBranch, branchWebTarget, handleBranchSwitch, handleFastForwardBranch, showPullDialog,
       showPushDialog, showMergeBranchDialog, showRebaseBranchDialog, showCreateBranchDialog,
       showCreateTagFromCommitDialog, showRenameBranchDialog, showDeleteBranchDialog, showCreateWorktreeDialog]);
 
@@ -2824,7 +2867,9 @@ function RepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshSigna
         break;
       case 'push-tag':
         if (tagName) {
-          await gitAdapter.raw(['push', 'origin', tagName]);
+          const remote = await gitAdapter.getPushRemote(currentBranch);
+          setBusyMessage(`git push ${remote} ${tagName}`);
+          await gitAdapter.raw(['push', remote, tagName]);
         }
         break;
       case 'checkout-commit':

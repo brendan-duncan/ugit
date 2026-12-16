@@ -599,6 +599,33 @@ export abstract class GitAdapter {
    */
   abstract getPushTargets(remote: string): Promise<{ upstreams: Record<string, string>; remoteBranches: string[] }>;
 
+  /**
+   * The remote to use when no branch says otherwise: origin if it exists, else the
+   * only (or first) remote, else 'origin'.
+   */
+  abstract getDefaultRemote(): Promise<string>;
+
+  /**
+   * Where `branch` pulls from: its configured upstream remote and branch, or the
+   * default remote and the same branch name when it has no upstream.
+   */
+  abstract getBranchUpstream(branch: string): Promise<{ remote: string; branch: string }>;
+
+  /**
+   * Where `branch` pushes to, as git itself would choose it (branch.<name>.pushRemote,
+   * remote.pushDefault, branch.<name>.remote), else the default remote.
+   */
+  abstract getPushRemote(branch: string): Promise<string>;
+
+  /** The default remote plus every remote some local branch tracks. */
+  abstract getTrackedRemotes(): Promise<string[]>;
+
+  /** The fetch URL of `remote`, or '' if it doesn't exist. */
+  abstract getRemoteUrl(remote: string): Promise<string>;
+
+  /** Whether `name` (e.g. 'fork/main') is a remote-tracking branch rather than a local one. */
+  abstract isRemoteBranch(name: string): Promise<boolean>;
+
   /** Whether this process has a git command queued or running for this repository. */
   abstract isRepoBusy(): Promise<boolean>;
 

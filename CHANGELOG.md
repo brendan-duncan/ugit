@@ -1,3 +1,12 @@
+## v1.12.1
+
+### Bug Fixes
+
+* Push, pull, fetch and Reset now use each branch's own remote instead of always
+  using origin, so branches that track a fork (or any other remote) push and pull
+  without errors. Tag commands, deleting a remote branch, branch web links and
+  ahead/behind counts follow the branch's remote too.
+
 ## v1.10.4
 
 ### New Features

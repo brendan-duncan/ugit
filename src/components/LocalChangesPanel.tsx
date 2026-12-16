@@ -392,10 +392,9 @@ function LocalChangesPanel({ unstagedFiles, stagedFiles, gitAdapter, onRefresh, 
     if (currentBranch) {
       try {
         setIsBusy(true);
-        const { upstreams } = await gitAdapter.getPushTargets('origin');
-        const remoteBranch = upstreams[currentBranch] || currentBranch;
-        if (onBusyMessageChange) onBusyMessageChange(`git fetch origin ${remoteBranch}`);
-        await gitAdapter.fetch('origin', [remoteBranch]);
+        const upstream = await gitAdapter.getBranchUpstream(currentBranch);
+        if (onBusyMessageChange) onBusyMessageChange(`git fetch ${upstream.remote} ${upstream.branch}`);
+        await gitAdapter.fetch(upstream.remote, [upstream.branch]);
         const counts = await gitAdapter.getAllAheadBehind();
         needsPull = (counts[currentBranch]?.behind ?? 0) > 0;
         if (onBranchStatusRefresh) {

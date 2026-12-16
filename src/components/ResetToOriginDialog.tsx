@@ -27,11 +27,11 @@ const ResetToOriginDialog: React.FC<ResetToOriginDialogProps> = ({ onClose, onRe
     <div className="dialog-overlay" onClick={handleOverlayClick}>
       <div className="dialog-content" onClick={(e) => e.stopPropagation()}>
         <div className="dialog-header">
-          <h3>Reset to origin</h3>
+          <h3>Reset to upstream</h3>
         </div>
 
         <div className="dialog-body">
-          <p>Reset local repository to origin.</p>
+          <p>Reset the current branch to its upstream branch on the remote, discarding local changes and commits.</p>
         </div>
 
         <div className="dialog-footer">

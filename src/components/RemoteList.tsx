@@ -255,17 +255,21 @@ function RemoteList({ remotes, onSelectRemoteBranch, selectedItem, collapsed, on
     }));
   };
 
-  const handleRemoteBranchContextMenu = (e: React.MouseEvent<HTMLDivElement>, remoteName: string, branchName: string) => {
+  const handleRemoteBranchContextMenu = async (e: React.MouseEvent<HTMLDivElement>, remoteName: string, branchName: string) => {
     e.preventDefault();
     e.stopPropagation();
 
     const fullName = `${remoteName}/${branchName}`;
-
-    // Check if current branch is tracking this remote branch
-    // This is a simplified check - in a real implementation, you'd check git config for tracking branches
-    const isTracking = currentBranch && fullName === `origin/${currentBranch}`;
-
+    // Read before the await: React may reuse the event's target afterwards.
     const rect = e.currentTarget.getBoundingClientRect();
+
+    // Whether the current branch tracks this remote branch, on whichever remote.
+    let isTracking = false;
+    if (currentBranch) {
+      const upstream = await gitAdapter.getBranchUpstream(currentBranch).catch(() => null);
+      isTracking = !!upstream && upstream.remote === remoteName && upstream.branch === branchName;
+    }
+
     setContextMenu({
       x: rect.left,
       y: rect.top + rect.height,
