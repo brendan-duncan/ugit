@@ -374,7 +374,7 @@
 .diff-image-label {
   padding: 8px 12px;
   background-color: var(--bg-secondary);
-  color: #cccccc;
+  color: var(--text-primary);
   font-size: 12px;
   font-weight: 600;
   border-radius: 4px 4px 0 0;
@@ -425,7 +425,7 @@
   border-radius: 4px;
   cursor: pointer;
   background-color: transparent;
-  color: #cccccc;
+  color: var(--text-primary);
   transition: all 0.2s;
 }
 

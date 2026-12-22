@@ -792,10 +792,13 @@ export abstract class GitAdapter {
   abstract getFileContentAtRevision(revision: string, filePath: string): Promise<string>;
 
   /**
-   * Read file from filesystem as binary
+   * Read a file's bytes as they are, or would be, in the working tree: a Git LFS
+   * file gives its contents rather than the pointer stored for it.
    * @param filePath - Path to the file relative to repo root
+   * @param revision - A commit, '' for the index, or null for the working tree
+   * @returns The contents, or null if there's no such file at that revision
    */
-  abstract readFileBinary(filePath: string): Promise<string>;
+  abstract readFileBytes(filePath: string, revision: string | null): Promise<Buffer | null>;
 
   /**
    * Get detailed information about a git stash entry

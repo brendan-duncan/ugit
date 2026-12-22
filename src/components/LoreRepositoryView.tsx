@@ -7,7 +7,8 @@ import LoreMergeResolver from './LoreMergeResolver';
 import LoreRevisionGraph from './LoreRevisionGraph';
 import LoreRepositoryTree from './LoreRepositoryTree';
 import LoreChangeTree from './LoreChangeTree';
-import LoreMediaView from './LoreMediaView';
+import LoreMediaView, { LoreMediaKind } from './LoreMediaView';
+import { mediaType } from '../utils/media';
 import LoreContextMenu, { LoreMenuItem } from './LoreContextMenu';
 import LoreStashDialog from './LoreStashDialog';
 import LoreApplyStashDialog from './LoreApplyStashDialog';
@@ -41,24 +42,12 @@ function changeColor(code: string): string {
   return CODE_COLORS[code[0]?.toUpperCase()] || 'var(--text-secondary)';
 }
 
-const IMAGE_MIME: Record<string, string> = {
-  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif',
-  webp: 'image/webp', bmp: 'image/bmp', svg: 'image/svg+xml', ico: 'image/x-icon', avif: 'image/avif',
-};
-function imageMime(path: string): string | null {
-  const ext = path.split('.').pop()?.toLowerCase() ?? '';
-  return IMAGE_MIME[ext] ?? null;
-}
-const AUDIO_MIME: Record<string, string> = {
-  mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', oga: 'audio/ogg', m4a: 'audio/mp4',
-  aac: 'audio/aac', flac: 'audio/flac', opus: 'audio/ogg', weba: 'audio/webm',
-};
-function mediaMime(path: string): { kind: 'image' | 'audio'; mime: string } | null {
-  const img = imageMime(path);
-  if (img) return { kind: 'image', mime: img };
-  const ext = path.split('.').pop()?.toLowerCase() ?? '';
-  if (AUDIO_MIME[ext]) return { kind: 'audio', mime: AUDIO_MIME[ext] };
-  return null;
+/** Media the Lore view can preview. Markdown, tables and notebooks stay text here. */
+function mediaMime(path: string): { kind: LoreMediaKind; mime: string } | null {
+  const media = mediaType(path);
+  if (!media || media.kind === 'markdown' || media.kind === 'table' || media.kind === 'notebook')
+    return null;
+  return { kind: media.kind, mime: media.mime };
 }
 function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -110,7 +99,7 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
   const [stashDialog, setStashDialog] = useState<{ files: StashInput[]; selectedOnly: boolean } | null>(null);
   const [applyStashTarget, setApplyStashTarget] = useState<LoreStash | null>(null);
   const [selectedStash, setSelectedStash] = useState<LoreStash | null>(null);
-  const [stashFile, setStashFile] = useState<{ file: LoreStashFile; kind: 'image' | 'audio' | 'text' | 'binary'; content?: string; url?: string } | null>(null);
+  const [stashFile, setStashFile] = useState<{ file: LoreStashFile; kind: LoreMediaKind | 'text' | 'binary'; content?: string; url?: string } | null>(null);
   // Default to the Lore-centric repository tree; Changes (commit flow) and Graph are toggles.
   const [viewMode, setViewMode] = useState<'changes' | 'files' | 'graph'>('files');
   const [treeFile, setTreeFile] = useState<LoreTreeNode | null>(null);
@@ -119,9 +108,11 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
   const [fileBinary, setFileBinary] = useState<boolean>(false);
   const [fileContent, setFileContent] = useState<string | null>(null);
   // Media (image/audio) preview & diff for the selected file (used in both Files and Changes views).
-  const [mediaKind, setMediaKind] = useState<'image' | 'audio' | null>(null);
+  const [mediaKind, setMediaKind] = useState<LoreMediaKind | null>(null);
   const [mediaNewUrl, setMediaNewUrl] = useState<string | null>(null);
   const [mediaOldUrl, setMediaOldUrl] = useState<string | null>(null);
+  // Revisions the media came from (null = working tree), for reading files a model refers to.
+  const [mediaRevs, setMediaRevs] = useState<{ new: string | null; old: string | null }>({ new: null, old: null });
   const [mediaLoadingOld, setMediaLoadingOld] = useState<boolean>(false);
   // Files view shows the file content by default; clicking a history revision shows its diff.
   const [historyDiff, setHistoryDiff] = useState<boolean>(false);
@@ -237,6 +228,12 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
 
   const clearMedia = () => { setMediaKind(null); setMediaNewUrl(null); setMediaOldUrl(null); };
 
+  const readMediaFile = useCallback(async (path: string, side: 'new' | 'old'): Promise<Buffer | null> => {
+    const rev = mediaRevs[side];
+    const b64 = rev === null ? client!.readWorkingFileBase64(path) : await client!.readFileAtRevisionBase64(path, rev);
+    return b64 === null ? null : Buffer.from(b64, 'base64');
+  }, [client, mediaRevs]);
+
   const onSelectFilePath = useCallback(async (filePath: string) => {
     setRevDetail(null);
     setSelectedStash(null);
@@ -248,6 +245,7 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
     if (media) {
       // Working tree (new) vs the current committed revision (old) — an image/audio diff.
       setMediaKind(media.kind);
+      setMediaRevs({ new: null, old: status?.local.signature ?? null });
       const b64 = client!.readWorkingFileBase64(filePath);
       setMediaNewUrl(b64 ? `data:${media.mime};base64,${b64}` : null);
       if (status?.local.number) {
@@ -726,6 +724,7 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
       const media = mediaMime(node.path);
       if (media) {
         setMediaKind(media.kind);
+        setMediaRevs({ new: fetched ? null : headRev ?? null, old: null });
         const b64 = fetched
           ? client!.readWorkingFileBase64(node.path)
           : (headRev ? await client!.readFileAtRevisionBase64(node.path, headRev) : null);
@@ -761,6 +760,7 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
     if (media) {
       // old (previous revision) vs new (this revision) — image/audio diff.
       setMediaKind(media.kind);
+      setMediaRevs({ new: cur.signature, old: prev?.signature ?? null });
       setMediaNewUrl(null);
       setMediaOldUrl(null);
       setMediaLoadingOld(true);
@@ -1265,7 +1265,7 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
                             <div style={{ display: 'flex', justifyContent: 'flex-end', padding: 4 }}>
                               <button className="lore-mini-btn" onClick={() => setHistoryDiff(false)}>← file</button>
                             </div>
-                            <LoreMediaView kind={mediaKind} name={treeFile.name} newUrl={mediaNewUrl} oldUrl={mediaOldUrl} loadingOld={mediaLoadingOld} />
+                            <LoreMediaView kind={mediaKind} name={treeFile.path} readFile={readMediaFile} newUrl={mediaNewUrl} oldUrl={mediaOldUrl} loadingOld={mediaLoadingOld} />
                           </>
                         ) : historyDiff ? (
                           <>
@@ -1275,7 +1275,7 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
                             <LoreDiffView diff={diffText} />
                           </>
                         ) : mediaKind ? (
-                          <LoreMediaView kind={mediaKind} name={treeFile.name} newUrl={mediaNewUrl} />
+                          <LoreMediaView kind={mediaKind} name={treeFile.path} readFile={readMediaFile} newUrl={mediaNewUrl} />
                         ) : fileBinary ? (
                           <div style={{ padding: 16 }}>
                             <div style={{ fontSize: 32, marginBottom: 8 }}>📦</div>
@@ -1401,11 +1401,11 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
                             <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{stashFile.file.path}</span>
                             <button className="lore-mini-btn" onClick={() => setStashFile(null)}>← files</button>
                           </div>
-                          {stashFile.kind === 'image' || stashFile.kind === 'audio'
-                            ? <LoreMediaView kind={stashFile.kind} name={stashFile.file.path} newUrl={stashFile.url ?? null} />
-                            : stashFile.kind === 'binary'
-                              ? <div className="lore-empty">Binary file — no preview.</div>
-                              : <pre className="lore-file-content">{stashFile.content ?? ''}</pre>}
+                          {stashFile.kind === 'binary'
+                            ? <div className="lore-empty">Binary file — no preview.</div>
+                            : stashFile.kind === 'text'
+                              ? <pre className="lore-file-content">{stashFile.content ?? ''}</pre>
+                              : <LoreMediaView kind={stashFile.kind} name={stashFile.file.path} newUrl={stashFile.url ?? null} />}
                         </>
                       ) : (
                         <div style={{ padding: 8 }}>
@@ -1427,7 +1427,7 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
                         </div>
                       )
                     ) : selectedPath && mediaKind ? (
-                      <LoreMediaView kind={mediaKind} name={selectedPath.split('/').pop() || selectedPath} newUrl={mediaNewUrl} oldUrl={mediaOldUrl} loadingOld={mediaLoadingOld} />
+                      <LoreMediaView kind={mediaKind} name={selectedPath} readFile={readMediaFile} newUrl={mediaNewUrl} oldUrl={mediaOldUrl} loadingOld={mediaLoadingOld} />
                     ) : selectedPath ? (
                       diffLoading ? <div className="lore-empty">Loading diff…</div> : <LoreDiffView diff={diffText} />
                     ) : branchDiff ? (

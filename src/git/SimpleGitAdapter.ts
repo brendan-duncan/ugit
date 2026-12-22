@@ -28,14 +28,16 @@ import GitAdapter, {
   IncompleteHistoryError } from './GitAdapter';
 import { GitCommandError, gitErrorHandler } from './gitErrors';
 import { withGitLock, isGitBusy } from './gitQueue';
+import { MAX_PREVIEW_BYTES } from '../utils/media';
 import * as fs from 'fs/promises';
 import * as fsSync from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { exec } from 'child_process';
+import { exec, execFile } from 'child_process';
 import { promisify } from 'util';
 
 const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
 // Separators for the `git log` format used by log(). Both are control characters that
 // can't appear in a commit message, so a body containing newlines - or a `git log` that
@@ -2760,13 +2762,51 @@ export class SimpleGitAdapter extends GitAdapter {
     }
   }
 
-  async readFileBinary(filePath: string): Promise<string> {
-    try {
+  async readFileBytes(filePath: string, revision: string | null): Promise<Buffer | null> {
+    const tooLarge = () => new Error(`This file is too large to preview (over ${MAX_PREVIEW_BYTES / (1024 * 1024)} MB).`);
+
+    if (revision === null) {
       const fullPath = path.join(this.repoPath, filePath);
-      const buffer = fsSync.readFileSync(fullPath);
-      return buffer.toString('binary');
+      try {
+        if ((await fs.stat(fullPath)).size > MAX_PREVIEW_BYTES)
+          throw tooLarge();
+        return await fs.readFile(fullPath);
+      } catch (error: any) {
+        if (error.code === 'ENOENT' || error.code === 'ENOTDIR')
+          return null;
+        throw error;
+      }
+    }
+
+    const startTime = performance.now();
+    const object = `${revision}:${filePath.replace(/\\/g, '/')}`;
+    const id = this._startCommand(`git cat-file --filters ${object}`, startTime);
+    try {
+      const { stdout } = await execFileAsync('git', ['cat-file', '--filters', object], {
+        cwd: this.repoPath,
+        encoding: 'buffer',
+        maxBuffer: MAX_PREVIEW_BYTES,
+        windowsHide: true,
+        env: {
+          ...process.env,
+          // The messages checked for below have to be in English.
+          LC_ALL: 'C',
+          GIT_TERMINAL_PROMPT: '0',
+          // Without this an LFS object that can't be fetched is an error; with it
+          // the pointer comes through, which callers can recognize.
+          GIT_LFS_SKIP_DOWNLOAD_ERRORS: '1'
+        }
+      });
+      return stdout;
     } catch (error: any) {
-      return '';
+      if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER')
+        throw tooLarge();
+      const message = error.stderr?.toString() || error.message;
+      if (/does not exist|exists on disk, but not in|but not at stage|invalid object name|not a valid object name/i.test(message))
+        return null;
+      throw new Error(message.trim());
+    } finally {
+      this._endCommand(id, startTime);
     }
   }
 

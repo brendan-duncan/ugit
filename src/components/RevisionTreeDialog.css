@@ -163,3 +163,9 @@
   white-space: pre;
   tab-size: 4;
 }
+
+.revision-tree-media {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}

@@ -261,6 +261,11 @@ function FileHistoryDialog({ gitAdapter, filePath, isDirectory = false, initialT
               file={{ path: selected.path, diff, status: selected.status || 'M' }}
               gitAdapter={gitAdapter}
               isStaged={false}
+              revisions={{
+                old: `${selected.commit.hash}^`,
+                new: selected.commit.hash,
+                oldPath: selected.renamedFrom
+              }}
               showChunkControls={false}
             />
           )

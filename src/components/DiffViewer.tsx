@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { FileDiff } from './types';
 import { GitAdapter } from '../git/GitAdapter';
 import { useSettings } from '../contexts/SettingsContext';
@@ -6,6 +6,9 @@ import { useAlert } from '../contexts/AlertContext';
 import MergeConflictResolver from './MergeConflictResolver';
 import { buildPartialPatch, listDiffLines } from '../utils/partialPatch';
 import { decorateDiff, focusHit } from '../utils/diffDecorate';
+import { imageDataUrl } from '../utils/imageUrl';
+import { MediaKind, hasTextSource, mediaType } from '../utils/media';
+import MediaPreview, { MediaSide } from './MediaPreview';
 import CodeMirror from '@uiw/react-codemirror';
 import { javascript } from '@codemirror/lang-javascript';
 import { json } from '@codemirror/lang-json';
@@ -25,14 +28,6 @@ import 'diff2html/bundles/css/diff2html.min.css';
 import './DiffViewer.css';
 
 import { ipcRenderer } from 'electron';
-
-// Helper function to check if file is an image
-function isImageFile(filePath: string): boolean {
-  if (!filePath)
-    return false;
-  const imageExtensions = /\.(png|jpg|jpeg|gif|bmp|svg|ico|webp|tiff|tif)$/i;
-  return imageExtensions.test(filePath);
-}
 
 let _isLightMode = false; // Module-level variable to track light mode for Diff2Html
 
@@ -214,16 +209,26 @@ function DifferenceImageViewer({ originalSrc, modifiedSrc }: DifferenceImageView
   );
 }
 
+/** Which two versions of a file a diff is between. */
+export interface DiffRevisions {
+  old: string;
+  new: string;
+  // The file's path in the old revision, if it was renamed.
+  oldPath?: string;
+}
+
 interface DiffViewerProps {
   file: FileDiff;
   gitAdapter: GitAdapter;
   isStaged: boolean;
+  // Set when the diff is of a commit or stash instead of the local changes.
+  revisions?: DiffRevisions;
   showChunkControls?: boolean;
   onRefresh?: () => Promise<void>;
   onError?: (error: string) => void;
 }
 
-function DiffViewer({ file, gitAdapter, isStaged, showChunkControls = true, onRefresh, onError }: DiffViewerProps): React.ReactElement {
+function DiffViewer({ file, gitAdapter, isStaged, revisions, showChunkControls = true, onRefresh, onError }: DiffViewerProps): React.ReactElement {
   const { showAlert, showConfirm } = useAlert();
   const { settings, getSetting, updateSetting } = useSettings();
   const [diff, setDiff] = useState<string>('');
@@ -242,6 +247,8 @@ function DiffViewer({ file, gitAdapter, isStaged, showChunkControls = true, onRe
   const [modifiedImageSrc, setModifiedImageSrc] = useState<string | null>(null);
   const [imageDiffMode, setImageDiffMode] = useState<'side-by-side' | 'swipe' | 'difference'>('side-by-side');
   const [swipePosition, setSwipePosition] = useState<number>(50);
+  // For files that have both a text diff and a preview, which one to show.
+  const [previewChoice, setPreviewChoice] = useState<{ [kind in MediaKind]?: boolean }>({});
   const [conflictSources, setConflictSources] = useState<{ oursLabel: string; theirsLabel: string } | null>(null);
   const [selectedConflictVersion, setSelectedConflictVersion] = useState<'ours' | 'theirs' | null>(null);
   const [mergeToolDropdownOpen, setMergeToolDropdownOpen] = useState<boolean>(false);
@@ -265,6 +272,28 @@ function DiffViewer({ file, gitAdapter, isStaged, showChunkControls = true, onRe
   const mergeToolDropdownRef = React.useRef<HTMLDivElement>(null);
   const settingsDropdownRef = React.useRef<HTMLDivElement>(null);
   const fileMenuRef = React.useRef<HTMLDivElement>(null);
+
+  // The two versions being compared: '' is the index and null the working tree.
+  // A conflicted file has no index entry of its own, so it's compared with HEAD.
+  const oldRevision = revisions ? revisions.old : (isStaged || file?.status === 'conflict' ? 'HEAD' : '');
+  const newRevision = revisions ? revisions.new : (isStaged ? '' : null);
+  const oldPath = revisions?.oldPath || file?.path;
+  // A new file object means the local changes were re-read, so the content may have
+  // changed. A commit's can't, and its viewers make a new object on every render:
+  // reloading for those would loop, since running git re-renders them.
+  const refreshToken = revisions ? undefined : file;
+  const oldLabel = revisions ? 'Before' : (oldRevision === 'HEAD' ? 'Original (HEAD)' : 'Original (Index)');
+  const newLabel = revisions ? 'After' : (isStaged ? 'Modified (Staged)' : 'Modified (Working)');
+
+  const mediaKind = file ? mediaType(file.path)?.kind : undefined;
+  const previewKind = mediaKind === 'image' ? undefined : mediaKind;
+  const hasSource = !!file && hasTextSource(file.path);
+  // Markdown opens on its diff, since it reads well as text. The others don't.
+  const showPreview = !!previewKind && (!hasSource || (previewChoice[previewKind] ?? previewKind !== 'markdown'));
+  const previewSides = useMemo((): MediaSide[] => [
+    { label: oldLabel, path: oldPath, read: (p) => gitAdapter.readFileBytes(p, oldRevision) },
+    { label: newLabel, path: file?.path, read: (p) => gitAdapter.readFileBytes(p, newRevision) },
+  ], [gitAdapter, oldLabel, oldPath, oldRevision, newLabel, file?.path, newRevision]);
 
   // Apply theme class based on setting
   useEffect(() => {
@@ -661,37 +690,32 @@ function DiffViewer({ file, gitAdapter, isStaged, showChunkControls = true, onRe
       setFileContent('');
       setFileType('');
 
-      if (isImageFile(file.path)) {
+      if (showPreview) {
+        // MediaPreview does its own loading.
+        setFileType('preview');
+        setLoading(false);
+        return;
+      }
+
+      if (mediaKind === 'image') {
         setFileType('image');
         setFileContent(file.path);
         setOriginalImageSrc(null);
         setModifiedImageSrc(null);
 
-        if (file.status === 'modified' || file.status === 'deleted') {
+        const loadImage = async (imagePath: string, revision: string | null): Promise<string | null> => {
           try {
-            const originalContent = await gitAdapter.getFileContentAtRevision('HEAD', file.path);
-            if (originalContent && originalContent.length > 0) {
-              const extension = file.path.split('.').pop()?.toLowerCase() || 'png';
-              const mimeType = extension === 'svg' ? 'image/svg+xml' : `image/${extension === 'jpg' ? 'jpeg' : extension}`;
-              const base64 = Buffer.from(originalContent, 'binary').toString('base64');
-              setOriginalImageSrc(`data:${mimeType};base64,${base64}`);
-            }
+            const bytes = await gitAdapter.readFileBytes(imagePath, revision);
+            return bytes && bytes.length > 0
+              ? await imageDataUrl(imagePath, bytes)
+              : null;
           } catch (err) {
-            console.error('Error loading original image:', err);
+            console.error(`Error loading image ${imagePath}:`, err);
+            return null;
           }
-
-          try {
-            const modifiedContent = await gitAdapter.readFileBinary(file.path);
-            if (modifiedContent && modifiedContent.length > 0) {
-              const extension = file.path.split('.').pop()?.toLowerCase() || 'png';
-              const mimeType = extension === 'svg' ? 'image/svg+xml' : `image/${extension === 'jpg' ? 'jpeg' : extension}`;
-              const base64 = Buffer.from(modifiedContent, 'binary').toString('base64');
-              setModifiedImageSrc(`data:${mimeType};base64,${base64}`);
-            }
-          } catch (err) {
-            console.error('Error loading modified image:', err);
-          }
-        }
+        };
+        setOriginalImageSrc(await loadImage(oldPath, oldRevision));
+        setModifiedImageSrc(await loadImage(file.path, newRevision));
 
         setLoading(false);
         return;
@@ -762,7 +786,7 @@ function DiffViewer({ file, gitAdapter, isStaged, showChunkControls = true, onRe
     loadContent();
     // The ignore-whitespace setting changes what git is asked for, so the diff
     // has to be fetched again when it's toggled.
-  }, [file, gitAdapter, isStaged, diffViewMode, isLightMode, settings?.diffIgnoreWhitespace]);
+  }, [refreshToken, file?.path, file?.diff, gitAdapter, isStaged, oldRevision, newRevision, showPreview, diffViewMode, isLightMode, settings?.diffIgnoreWhitespace]);
 
   // Also reload when file status changes (e.g., after merge resolution)
   useEffect(() => {
@@ -1106,7 +1130,9 @@ function DiffViewer({ file, gitAdapter, isStaged, showChunkControls = true, onRe
             </div>
           </div>
         )}
-        {loading ? (
+        {showPreview ? (
+          <MediaPreview kind={previewKind} sides={previewSides} refreshToken={refreshToken} />
+        ) : loading ? (
           <div className="diff-loading">Loading...</div>
         ) : fileType === 'image' ? (
           <div className="diff-image-container">
@@ -1115,7 +1141,7 @@ function DiffViewer({ file, gitAdapter, isStaged, showChunkControls = true, onRe
                 {imageDiffMode === 'side-by-side' && (
                   <>
                     <div className="diff-image-panel">
-                      <div className="diff-image-label">Original (HEAD)</div>
+                      <div className="diff-image-label">{oldLabel}</div>
                       <div className="diff-image-display">
                         <img
                           src={originalImageSrc}
@@ -1125,7 +1151,7 @@ function DiffViewer({ file, gitAdapter, isStaged, showChunkControls = true, onRe
                       </div>
                     </div>
                     <div className="diff-image-panel">
-                      <div className="diff-image-label">Modified (Working)</div>
+                      <div className="diff-image-label">{newLabel}</div>
                       <div className="diff-image-display">
                         <img
                           src={modifiedImageSrc}
@@ -1181,17 +1207,9 @@ function DiffViewer({ file, gitAdapter, isStaged, showChunkControls = true, onRe
               </>
             ) : (
               <div className="diff-image-display">
-                <img
-                  src={`file://${gitAdapter.repoPath}/${file.path}`}
-                  alt={file.path}
-                  className="diff-image"
-                  onError={(e) => {
-                    const target = e.target as HTMLImageElement;
-                    target.style.display = 'none';
-                    const nextElement = target.nextElementSibling as HTMLElement;
-                    nextElement.style.display = 'block';
-                  }}
-                />
+                {originalImageSrc || modifiedImageSrc
+                  ? <img src={modifiedImageSrc || originalImageSrc} alt={file.path} className="diff-image" />
+                  : <div className="diff-empty">This image couldn't be loaded</div>}
               </div>
             )}
           </div>
@@ -1333,6 +1351,22 @@ function DiffViewer({ file, gitAdapter, isStaged, showChunkControls = true, onRe
           <div className="diff-empty">No changes to display</div>
         )}
       </div>
+      {previewKind && hasSource && (
+        <div className="diff-image-mode-selector">
+          <button
+            className={`diff-image-mode-btn ${showPreview ? '' : 'active'}`}
+            onClick={() => setPreviewChoice(prev => ({ ...prev, [previewKind]: false }))}
+          >
+            Source
+          </button>
+          <button
+            className={`diff-image-mode-btn ${showPreview ? 'active' : ''}`}
+            onClick={() => setPreviewChoice(prev => ({ ...prev, [previewKind]: true }))}
+          >
+            Preview
+          </button>
+        </div>
+      )}
       {fileType === 'image' && originalImageSrc && modifiedImageSrc && (
         <div className="diff-image-mode-selector">
           <button

@@ -214,6 +214,7 @@ function StashViewer({ stash, stashIndex, gitAdapter }: StashViewerProps): React
                       }}
                       gitAdapter={gitAdapter}
                       isStaged={false}
+                      revisions={{ old: `stash@{${stashIndex}}^`, new: `stash@{${stashIndex}}` }}
                       showChunkControls={false}
                     />
                   </div>

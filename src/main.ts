@@ -125,7 +125,27 @@ function createWindow(): void {
       : path.join(__dirname, '..', 'assets', 'icon.png'),
     webPreferences: {
       nodeIntegration: true,
-      contextIsolation: false
+      contextIsolation: false,
+      // The PDF viewer, for previews
+      plugins: true
+    }
+  });
+
+  // Previewed files can have links in them, a PDF's being out of our hands. Those
+  // go to the browser: a page opened here would get this window's Node access.
+  const openInBrowser = (url: string) => {
+    if (/^(https?|mailto):/i.test(url))
+      shell.openExternal(url);
+  };
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    openInBrowser(url);
+    return { action: 'deny' };
+  });
+  mainWindow.webContents.on('will-frame-navigate', (event) => {
+    const isOurs = /^(blob|about|data|chrome-extension):/i.test(event.url) || (event.isMainFrame && event.url.startsWith('file:'));
+    if (!isOurs) {
+      event.preventDefault();
+      openInBrowser(event.url);
     }
   });
 
@@ -397,10 +417,13 @@ async function openRepository(): Promise<void> {
   }
 }
 
-// Suppress cache access denied errors - must be set before app.whenReady()
-app.commandLine.appendSwitch('disable-gpu');
-app.commandLine.appendSwitch('disable-software-rasterizer');
+// These must be set before app.whenReady().
+// The GPU is there for WebGL, which 3D model previews need; the window itself is
+// drawn in software. Where there's no usable GPU, WebGL falls back to software too.
+app.commandLine.appendSwitch('enable-unsafe-swiftshader');
+// Suppress cache access denied errors
 app.commandLine.appendSwitch('disable-gpu-cache');
+app.commandLine.appendSwitch('disable-gpu-shader-disk-cache');
 app.commandLine.appendSwitch('disable-gpu-sandbox');
 app.commandLine.appendSwitch('disable-gpu-compositing');
 app.commandLine.appendSwitch('disable-gpu-rasterization');
