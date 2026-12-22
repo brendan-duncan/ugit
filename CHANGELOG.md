@@ -1,3 +1,34 @@
+## v1.13.0
+
+### New Features
+
+* The diff viewer now previews many more kinds of file, with the old and new
+  versions together. Previews work for local changes, commits, stashes, file
+  history and "Browse Files at This Commit", and show the real contents of Git LFS
+  files.
+  * Audio plays in the diff viewer, with waveforms that highlight what changed.
+    Video plays too.
+  * 3D models (glTF/GLB, FBX, USD, OBJ, STL and PLY) open in an interactive view
+    with a shared camera, wireframe mode and animation playback.
+  * CSV and TSV files are shown as a table with the changed cells, rows and columns
+    marked.
+  * Markdown can be switched between its diff and the rendered page.
+  * PDFs, fonts and Jupyter notebooks are shown as they look when opened.
+  * TGA, TIFF, PSD, EXR, HDR and DDS images can be compared like any other image.
+* Lore repositories preview video, 3D models, PDFs, fonts and the new image formats
+  as well.
+
+### Changes
+
+* Unstaged images are now compared with the staged version instead of HEAD, the
+  same as text diffs.
+
+### Bug Fixes
+
+* Fixed images in commits, stashes and file history showing the working copy
+  instead of the versions being looked at.
+* Fixed the original version of images over 1 MB not loading.
+
 ## v1.12.1
 
 ### Bug Fixes
