@@ -67,10 +67,11 @@ function LoreRevisionGraph({ revisions, localHead, remoteHead, selectedSignature
             style={{ height: ROW_H, boxSizing: 'border-box' }}
             onClick={() => onSelect(r.rev)}
             onContextMenu={(e) => onContextMenu?.(e, r.rev)}
-            title={`revision ${r.rev.number} · ${r.rev.signature.slice(0, 12)}`}
+            title={[`revision ${r.rev.number} on ${r.rev.branch}`, r.rev.author, r.rev.date, r.rev.signature.slice(0, 12)].filter(Boolean).join(' · ')}
           >
             <span className="lore-history-num">{r.rev.number}</span>
-            <span className="lore-row-name">{r.rev.message}</span>
+            <span className="lore-row-name">{r.rev.message.split('\n')[0]}</span>
+            <span className="lore-row-note">{r.rev.branch}</span>
             {r.rev.signature === localHead && <span className="lore-chip active">HEAD</span>}
             {r.rev.signature === remoteHead && <span className="lore-chip">remote</span>}
           </div>

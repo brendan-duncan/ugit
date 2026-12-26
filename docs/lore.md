@@ -10,9 +10,9 @@ ugit shows a Lore repository in its own **Lore panel** (a tab tinted violet). Th
 GUI-first; the one place you still touch the command line is running/standing up the **Lore
 server**, covered below.
 
-> Status: experimental. Everything here works against a local dev server. The auth/login flow
-> is wired to Lore's documented JWT/OIDC contract but not verified against a secured server (the
-> dev server runs with auth disabled).
+> Status: experimental. ugit needs **Lore 0.16.0 or newer**. Everything here works against a local
+> dev server. Logging in is not verified against a secured server (the dev server runs with auth
+> disabled).
 
 ---
 
@@ -37,18 +37,22 @@ unmergeable binary assets you **lock before you edit** so two people can't clobb
 
 ugit drives the `lore` CLI (and, for a local server, `loreserver`). Get them either way:
 
-- **From ugit:** **Settings → Lore**. If the tools aren't found, click **Install Lore** — ugit runs
-  Epic's official installer for your platform and re-detects the binaries.
+- **From ugit:** **Settings → Lore**. Click **Install Lore** (or **Update Lore**, if the installed
+  version is too old) — ugit runs Epic's official installer for your platform, once for `lore` and
+  once for `loreserver`, and re-detects the binaries. Stop a local server first.
 - **By hand** (Epic's [install script](https://epicgames.github.io/lore/how-to/install-lore-cli/)):
   - macOS/Linux: `curl -fsSL https://raw.githubusercontent.com/EpicGames/lore/main/scripts/install.sh | bash`
   - Windows (PowerShell): `irm https://raw.githubusercontent.com/EpicGames/lore/main/scripts/install.ps1 | iex`
 
-  The installer downloads `lore` (and `loreserver`) and adds them to your PATH. Verify with
-  `lore --version`.
+  The installer downloads `lore` and adds it to your PATH. Run it again with the environment
+  variable `LORE_SERVER=1` to get `loreserver`. Verify with `lore --version`.
+
+**Upgrading from an older Lore?** Copy the server's data folder before you start the new server.
+It updates the store, and an older server may not be able to read it afterwards.
 
 **Where ugit looks for the binaries:** the **Lore Executable Path** / **Lore Server Path** in
-Settings first, then the `LORE_BIN` / `LORE_SERVER_BIN` environment variables, then `~/bin`, then
-`PATH`. Set the Settings path if your install lives somewhere non-standard.
+Settings first, then the `LORE_BIN` / `LORE_SERVER_BIN` environment variables, then the installer's
+folder (`~/bin` on Windows, `~/.local/bin` elsewhere), then `PATH`. Set the Settings path if your install lives somewhere non-standard.
 
 ### Run a local server
 
@@ -57,7 +61,9 @@ durable, authenticated infrastructure; for trying things out you run a local one
 
 - **From ugit:** **File → Local Lore Server…** — pick a **data folder** (where the store lives) and
   click **Start**. ugit launches `loreserver` against that folder, shows a live **health status**,
-  and offers **Stop**. The repo URL is `lore://127.0.0.1:41337/`.
+  and offers **Stop**. The repo URL is `lore://127.0.0.1:41337/`. Use **Stop** rather than ending
+  the process: a push takes a few seconds to reach the disk, and on Windows ugit waits for that
+  before it ends the server.
 - **By CLI:** the demo install starts one for you (re-run the install script with the demo flag —
   `LORE_DEMO=1` on Windows, `--demo` on macOS/Linux), or run `loreserver` directly.
 
@@ -73,8 +79,8 @@ survive restarts.
 
 **For a team**, the server is shared infrastructure (a durable store, real TLS cert, auth enabled).
 Everyone points their clones at the same `lore://` URL. Auth uses JWT/OIDC — authenticate the CLI
-once with `lore login` (browser, or `--token-type … --token …`); ugit then reuses that identity
-(there is no separate login form in the GUI yet).
+from the repository menu → **Log In to Server…**, which opens your browser, or on the command line
+with `lore login`. **Log Out** is in the same menu.
 
 ---
 
@@ -102,19 +108,26 @@ Now teammates can clone `lore://<server>/MyGame` and you're all working against 
 
 ## 4. Tour of the Lore panel
 
-**Toolbar:** Refresh · Sync · Push · Branch · and three view toggles — **Changes**, **Files**,
+**Toolbar:** Refresh · Sync · Push · and three view toggles — **Changes**, **Files**,
 **Graph** (the active one is highlighted). On the right, the **sync gauge** shows
 `local rev ⇄ remote rev`, colored green when in sync, amber when ahead/behind — your at-a-glance
-"am I up to date with the server?" indicator.
+"am I up to date with the server?" indicator. The dot beside it is green while ugit is listening to
+the server: when someone pushes, locks a file or adds a branch, the panel updates by itself.
 
 ### Changes view (the commit flow)
 - **Changes not staged** / **Staged for commit** lists. Each row has **Stage/Unstage** and
   **Lock/Unlock**. Click a file to see its diff (text) on the right. Right-click for more —
   **Discard** (revert a file to the committed revision), **Stash**, and **Ignore** (see Parts 13–14).
-- A **commit box** at the bottom; commit creates a new local revision (push to publish).
+- **Ignore whitespace** above the diff hides changes that are only spacing.
+- **Moved files:** Lore doesn't detect moves made outside it, so they show up as one deleted and one
+  added file. Select both (Ctrl+click), right-click and choose **Stage as Move** to keep the file's
+  history.
+- A **commit box** at the bottom; commit creates a new local revision (push to publish), then shows
+  what was committed and how much was stored.
 - **Stashes** section: set aside work-in-progress and restore it later (Part 13).
-- **Branches** in the sidebar: switch by clicking, **+ New** to create, and **Merge** to merge a
-  branch into the current one. Right-click a branch for more: **Diff against \<current\>** (lists
+- **Branches** in the sidebar: switch by clicking and **+ New** to create. Branches that are only on
+  the server are listed too; clicking one fetches it. Right-click a branch for more: **Merge into
+  \<current\>**, **Diff against \<current\>** (lists
   what that branch has that the current one doesn't — click a file to diff it), protect/unprotect,
   archive, and **Edit Metadata…** (key/value attributes on the branch).
 - **Metadata** is editable as key/value pairs at every level: the **repository** (repo **…** menu →
@@ -127,8 +140,9 @@ Now teammates can clone `lore://<server>/MyGame` and you're all working against 
 - **Sparse view** section: view/edit the `.lore/view` filter (see below).
 - **Links / Layers** sections: compose sub-repositories (Part 10).
 - **Bisect** section: binary-search history for the revision that introduced a change (Part 12).
-- **History** (right): revisions with **Amend** (latest message), **Revert**, and **Pick**
-  (cherry-pick). Click a revision to see its changed files.
+- **History** (right): click a revision to see its changed files. Right-click one to **Sync to** it,
+  **Reset Branch to Here**, start a **New Branch from Here**, **Cherry-pick**, **Revert**, or **Amend**
+  the latest message.
 
 ### Files view (the repository tree) — the default
 The working set as a **sparse tree of the repo** (like a Perforce depot/workspace tree):
@@ -139,7 +153,8 @@ The working set as a **sparse tree of the repo** (like a Perforce depot/workspac
   offers **Check out (fetch to disk)** to pull it down. See Part 8.
 - Select a file to see, on the right: its **info** (size/hash/status), an **image preview** (for
   png/jpg/etc.) or a **binary asset card** (for other binaries) or a **text diff**, and its
-  **per-file history** — click a revision to diff that asset at that point in time.
+  **per-file history** — click a revision to diff that asset at that point in time. **Blame** shows who
+  last changed each line of a text file.
 - Right-click a file → **Dependencies…** to view and edit Lore's per-file dependency graph (the
   files it depends on, and the files that depend on it). These edges drive dependency-based
   selective clone/sync.
@@ -149,11 +164,17 @@ A lane-based **revision graph** across branches, with merges shown, and **HEAD**
 markers so you can see exactly what's local-only (unpushed) versus on the server.
 
 ### Repository menu (the **…** by the repo name)
-Open/copy paths, **Repository Metadata…**, **Find Revision…** (by number or metadata `key`/
-`key=value` — jumps to the match), **Repository Info…**, **Verify Repository** (consistency check),
-**Run Garbage Collection**, **List Instances**, **Clean Working Directory**, and **Watch Events…**
-(subscribe to repository events for a bounded window — handy to see pushes/locks from others land in
-real time).
+- Open the folder in the file explorer, editor or console, and copy its path or URL.
+- **Recent Activity…** — pushes, locks and new branches on the server since you opened the tab.
+- **Repository Metadata…**, **Repository Info…**, **Find Revision…** (by number or metadata `key`/
+  `key=value` — jumps to the match).
+- **Unmergeable File Types…** — which extensions need a lock before editing (Part 9).
+- **Rename Repository…** — changes the name on the server. Existing working copies keep working.
+- **Verify Repository** (consistency check), **Run Garbage Collection**, **Clean Working Directory…**.
+- **List Instances…** and **Clone Working Copy…** — make another working copy at the same revision,
+  including your local changes. This needs a shared store (Part 11).
+- **Log In to Server…**, **Log Out**.
+- **Reset to Server…** — go back to the server's version of the branch.
 
 ---
 
@@ -183,7 +204,7 @@ This is where Lore's centralized, lock-oriented model matters. From Lore's persp
   file or a texture. The Lore workflow is **exclusive locking**: before editing such a file,
   select it and click **Lock**. Everyone else sees `🔒 <your name>` on that file in the Files
   tree and Changes list, so they know not to touch it. Commit, push, then **Unlock**. (On the
-  auth-disabled dev server the owner shows as `<unknown>`; a real server shows real identities.)
+  auth-disabled dev server there are no identities, so locks show no owner.)
 
 - **Text can branch and merge.** Source code and other text can be worked on in parallel
   branches and merged; conflicts are resolved per-hunk (Part 7).
@@ -207,8 +228,9 @@ Concrete example — an artist and a programmer share `MyGame`:
 
 ## 7. Resolving merge conflicts
 
-When you **Merge** a branch and text files conflict, the panel enters a merge state:
-- A **merge banner** appears (with the incoming revision and an **Abort** button).
+When you **Merge** a branch and text files conflict, the panel enters a merge state. (**Cherry-pick**
+and **Revert** work the same way.)
+- A **merge banner** appears (with the incoming revision and an **Abort merge** button).
 - A **Conflicts** section lists the conflicted files. Per file you can quick-resolve with
   **Mine** / **Theirs**, or click **Resolve…** to open the **interactive 3-way resolver**.
 - In the resolver, each conflict block shows **Ours / Base / Theirs**; pick one (or *both*) per
@@ -228,15 +250,18 @@ a gitignore-style file stored at `.lore/view`.
 
 The filter reads top-down:
 
-- `**` — exclude everything.
-- `!pattern` — **re-include** matching paths.
+- `/*` — exclude everything.
+- `!/path/` — **re-include** a folder and everything in it. `!/path/*.ext` re-includes files by type.
+
+The leading `/` ties a pattern to the top of the repository. When several patterns match a file, the
+last one wins.
 
 So you typically start by excluding everything, then add back the areas you want:
 
 ```
-**
-!Content/*.ts
-!Content/*.material
+/*
+!/Content/*.ts
+!/Content/*.material
 ```
 
 That checks out only the `.ts` scripts and `.material` files under `Content/`. (Cloning the
@@ -249,11 +274,12 @@ up as changes. A blank filter means a full checkout.
 This is the normal way to get a partial checkout:
 
 1. **File → Clone…**
-2. Pick **Lore** (auto-selected once the URL starts with `lore://`).
+2. Pick **Lore** (auto-selected once the URL starts with `lore://` or `lores://`).
    - **Repository URL:** `lore://127.0.0.1:41337/TPS_Demo`
    - **Parent Folder / Name:** where to put the local folder.
-3. In the **Sparse view filter (optional)** box, paste your `**` / `!pattern` filter (leave it
-   blank for a full clone).
+3. Under **What to check out**, choose **Only these paths (sparse)** and list the folders, files or
+   patterns you want, one per line, such as `Content/Characters` or `Content/*.material`. ugit writes
+   the filter for you.
 4. **Clone.** Only the matching files are fetched and written.
 
 From the CLI this is `lore repository clone <url> <path> --view <file>` (the file must be
@@ -261,13 +287,12 @@ BOM-free; ugit handles that for you).
 
 ### Change the view later
 
-Open the repo, go to the **Changes** view's **Sparse view** section, and click **Edit**. Set the
-same gitignore-style filter and save. Editing the view governs **future** syncs — it does *not*
-retroactively re-materialize the current checkout. To pull in newly-included files (or drop
-newly-excluded ones), **Sync** afterward. From the CLI that reconciliation is
-`lore sync --reset`.
+Open the repo, go to the sidebar's **Sparse view** section, and click **Edit**. Set the
+gitignore-style filter and click **Apply**. ugit fetches newly included files and removes excluded
+ones right away, staying on the same revision. If a file that would be removed has local edits,
+nothing changes and ugit tells you which file it is. Commit or unstage anything staged first.
 
-### "Bare" clones, and why the Files view shows `D` on everything
+### "Bare" clones
 
 The Clone dialog also offers a **Metadata only (bare)** option. A bare clone fetches the latest
 **revision tree** but **zero files** — it's for inspecting history or tooling, not day-to-day
@@ -275,10 +300,8 @@ editing. Every path still appears in the **Files** tree (it's read from the revi
 from disk), each dimmed and tagged **☁ not fetched**; clicking one previews its content streamed
 from the store.
 
-To turn a bare clone into a working one, give it a view (Changes → **Sparse view** → **Edit** —
-empty for everything, or a `**`/`!` filter for a subset) and then **Sync** (CLI: `lore sync
---reset`) to materialize the files. For normal work, prefer a **full** or **sparse** clone over
-bare.
+To turn a bare clone into a working one, check out the folders you need from the **Files** tree
+(below). For normal work, prefer a **full** or **sparse** clone over bare.
 
 ### Browsing and checking out un-fetched files
 
@@ -288,10 +311,10 @@ it — ugit streams that single file's content from the store at the current rev
 materializing it.
 
 To actually pull a file onto disk, **right-click it in the Files tree → Check out (fetch to
-disk)** (or **Check out folder…** on a directory). ugit adds the path to your sparse view and
-syncs, materializing just that file — it won't drop anything already checked out (the underlying
-`sync --reset` is additive). The row loses its **☁ not fetched** tag once it's on disk. You can
-also widen the **Sparse view** filter directly and **Sync** to pull a whole set at once.
+disk)** (or **Check out folder** on a directory). ugit adds the path to your sparse view and
+fetches just that, on the revision you're on. Your local edits are left alone. The row loses its
+**☁ not fetched** tag once it's on disk. You can also edit the **Sparse view** filter directly to pull
+a whole set at once.
 
 ---
 
@@ -311,12 +334,17 @@ can multi-select in the Files tree to lock several at once). Under the hood ugit
 lists every lock in the repo. The Locks section is your "what's checked out right now" board;
 release a lock from there too. (ugit reads this from `lore lock query`.)
 
+**Being asked to lock.** Lore knows which file types can't be merged. When you change one without
+holding its lock, the Changes view marks it **unmergeable** and offers a **Lock** button, or warns you
+that someone else has it locked. Set the types for the whole repository from the repository menu →
+**Unmergeable File Types…**, or decide for a single file from its menu in the **Files** tree.
+
 **The flow.** Lock → edit → Stage → Commit → Push → **Unlock**. Hold the lock only while you're
 actively changing the file, and release it as soon as you've pushed so teammates can take their
 turn.
 
-> On the auth-disabled dev server the owner shows as `<unknown>` (there's no identity to attribute
-> the lock to). A real, authenticated server shows real names.
+> On the auth-disabled dev server a lock has no owner (there's no identity to attribute it to). An
+> authenticated server reports who holds it.
 
 ---
 
@@ -350,7 +378,7 @@ another repo).
 
 In the **Layers** section click **+ Layer** and fill in:
 - **mount path** — where the overlay applies.
-- **repository** — the layer repo's **id or name** (it's resolved against the server, not a URL).
+- **repository** — the layer repo's URL, or its **id or name** on the same server.
 - **source path** — subtree to overlay (default `/`).
 - **metadata key** (optional) — match the layer's revision by this metadata key (variant/stream
   composition).
@@ -448,18 +476,18 @@ the ignore rules with the team.
 | Tab opens the git view, not Lore | The folder has no `.lore/` (wrong folder, or not created yet). |
 | "lore not recognized" / spawn error | Set the **Lore Executable Path** in Settings, or set `$env:LORE_BIN` / put `lore` on PATH. |
 | `Stage` did nothing from the CLI | The CLI resolves paths against the current directory; the GUI handles this for you. |
-| Lock owner shows `<unknown>` | Expected on the auth-disabled dev server. |
-| Files view shows `D` on **every** file | You did a **bare** clone (no files on disk). Set a view and Sync, or re-clone full/sparse — see Part 8. |
-| Sparse clone fetched everything | The view filter was empty or didn't start with `**`. Excludes-then-`!`re-includes; a blank box = full checkout. |
+| Locks show no owner | Expected on the auth-disabled dev server. |
+| ugit says Lore is too old | Update it in **Settings → Lore** (Part 2). |
+| "Failed to read state data" when cloning | The server's store is missing that data, for example because the server was ended right after a push. Push again from a working copy that has it. |
+| Sparse clone fetched everything | The view filter was empty or didn't start with `/*`. Excludes-then-`!`re-includes; a blank box = full checkout. |
 
 **Not yet in the GUI** (Lore capabilities ugit doesn't surface):
 
-- **Auth login round-trip** — wired but unverified; needs a secured server with an OIDC/JWK issuer
-  (the dev server runs with auth disabled). Authenticate the CLI with `lore login` and ugit reuses it.
+- **Logging in with a token** — ugit logs in through the browser. For a token, use `lore login` on the
+  command line and ugit reuses it. Neither is verified against a secured server.
 - **Dependency-based selective clone/sync** — the per-file dependency graph is editable (Part 4),
   but cloning/syncing *by* it (`--root-file`, `--dependency-tag`) and other advanced clone modes
-  (`--virtual`, `--prefetch`) aren't exposed.
-- **`service`** — `service start/stop` exit 1 with no output on the dev setup; non-functional here.
+  (such as virtual file systems) aren't exposed.
 - **Partitions** — no client CLI surface (server-admin scope).
 - **Destructive / niche operations** — `repository delete`, `file obliterate`, `file hash`,
   `branch latest`, and `revision restore` (which errors on a basic test) are left out.

@@ -37,19 +37,13 @@ interface LocalServer {
 
 /**
  * Turn a newline-separated list of include paths into a Lore view filter (`.lore/view`):
- * exclude everything, then re-include each path. A bare folder (no glob) becomes `path/**`,
- * a trailing slash becomes `.../**`, and explicit globs are kept as-is.
+ * exclude everything, then re-include each path from the repository root. A path without
+ * wildcards covers a folder and everything in it; globs are kept as-is.
  */
 function buildLoreView(includePaths: string): string {
   const lines = includePaths.split('\n').map(s => s.trim()).filter(Boolean);
   if (lines.length === 0) return '';
-  const includes = lines.map(raw => {
-    let p = raw.replace(/^!+/, '').replace(/^\/+/, '');
-    if (p.endsWith('/')) p = p + '**';
-    else if (!p.includes('*')) p = p + '/**';
-    return '!' + p;
-  });
-  return ['**', ...includes].join('\n');
+  return ['/*', ...lines.map(raw => `!/${raw.replace(/^!+/, '').replace(/^\/+/, '')}`)].join('\n');
 }
 
 /** Extract a default local folder name from a clone URL (handles git .git and lore:// URLs). */
@@ -75,7 +69,7 @@ function lastSegment(repo: string): string {
  * A bare `lore://host:port` yields an empty repo.
  */
 function splitLoreUrl(url: string): { server: string; repo: string } {
-  const m = url.trim().match(/^(lore:\/\/[^/]+)(?:\/(.*))?$/i);
+  const m = url.trim().match(/^(lores?:\/\/[^/]+)(?:\/(.*))?$/i);
   if (m) return { server: m[1], repo: (m[2] || '').replace(/\/+$/, '') };
   return { server: url.trim().replace(/\/+$/, ''), repo: '' };
 }
@@ -111,7 +105,7 @@ function CloneDialog({ onClose, onClone }: CloneDialogProps) {
   // when the Repository field is blank; a full lore:// URL pasted into it is used verbatim.
   const resolveLoreUrl = useCallback((): string => {
     const seg = remoteName.trim();
-    if (/^lore:\/\//i.test(seg)) return seg.replace(/\/+$/, '');
+    if (/^lores?:\/\//i.test(seg)) return seg.replace(/\/+$/, '');
     if (!effectiveServer || !seg) return '';
     return `${effectiveServer}/${seg}`;
   }, [remoteName, effectiveServer]);
@@ -140,7 +134,7 @@ function CloneDialog({ onClose, onClone }: CloneDialogProps) {
     navigator.clipboard.readText().then(text => {
       const t = (text || '').trim();
       if (!t) return;
-      if (/^lore:\/\//i.test(t)) {
+      if (/^lores?:\/\//i.test(t)) {
         setType('lore');
         const { server, repo } = splitLoreUrl(t);
         setServerUrl(server);
@@ -355,8 +349,8 @@ function CloneDialog({ onClose, onClone }: CloneDialogProps) {
               </label>
               {scope === 'bare' && (
                 <small style={{ display: 'block', marginTop: 4, marginLeft: 22, color: 'var(--text-warning, #c08000)', fontSize: '0.8rem' }}>
-                  ⚠ Fetches the revision tree but no files — the Files view will show every file as <code>D</code> (deleted)
-                  until you set a view and sync. For inspection/tooling, not editing.
+                  ⚠ Fetches the revision tree but no files. You can browse and preview everything in the Files view, and
+                  check out the files and folders you need from there.
                 </small>
               )}
 

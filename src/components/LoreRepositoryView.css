@@ -77,6 +77,8 @@
 .lore-badge.behind,
 .lore-badge.diverged { color: var(--warning-color); }
 .lore-badge.no-remote { color: var(--text-secondary); }
+.lore-badge.offline,
+.lore-badge.unauthorized { color: var(--danger-color); }
 
 /* Generic list rows (branches, locks, files) */
 .lore-row {
@@ -342,3 +344,44 @@
   border-color: var(--accent-color);
 }
 .lore-view-toggle .toolbar-button.active .toolbar-button-label { font-weight: 700; }
+
+/* Secondary text inside a row (where a file moved from, a revision's branch, …) */
+.lore-row-note { color: var(--text-secondary); font-size: 11px; white-space: nowrap; }
+
+/* A notice above the changed files (unlocked unmergeable files, an outdated CLI) */
+.lore-notice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  font-size: 12px;
+  background: color-mix(in srgb, var(--warning-color) 12%, var(--bg-secondary));
+  border-bottom: 1px solid var(--border-color);
+}
+.lore-notice > span:first-child { flex: 1; }
+
+/* Shown next to the sync gauge while the server is sending events */
+.lore-live {
+  width: 7px; height: 7px; border-radius: 50%; padding: 0; border: none; cursor: pointer;
+  background: var(--text-secondary);
+}
+.lore-live.on { background: var(--success-color); }
+
+/* Blame: revision | line numbers | code, one grid row per run of lines */
+.lore-blame {
+  display: grid;
+  grid-template-columns: 220px auto 1fr;
+  font-family: monospace; font-size: 12px; line-height: 1.45;
+}
+.lore-blame > * { border-top: 1px solid var(--border-color); margin: 0; font: inherit; }
+.lore-blame-who {
+  display: flex; align-items: flex-start; gap: 6px; padding: 0 8px; min-width: 0;
+  background: var(--bg-secondary); color: var(--text-secondary); text-align: left;
+  border-width: 1px 0 0; border-style: solid; cursor: pointer;
+}
+.lore-blame-who:hover { color: var(--text-primary); }
+.lore-blame-who.none { cursor: default; font-style: italic; }
+.lore-blame-who.uncommitted { color: var(--warning-color); }
+.lore-blame-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lore-blame-nums { padding: 0 8px; text-align: right; color: var(--text-secondary); user-select: none; }
+.lore-blame-code { padding: 0 8px; white-space: pre; tab-size: 4; color: var(--text-primary); }

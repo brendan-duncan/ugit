@@ -1,7 +1,11 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { ipcRenderer } from 'electron';
 import { useLore } from '../hooks/useLore';
 import { useAlert } from '../contexts/AlertContext';
-import { LoreFileChange } from '../lore';
+import {
+  LoreFileChange, LoreTreeNode, LoreFileInfo, LoreFileHistoryEntry, LoreStash, LoreStashFile, StashInput, LoreBisectStep,
+  LoreMetadataEntry, LoreUnmergeable, LoreCommitResult, LoreMergeResult, LORE_MIN_VERSION, ZERO_SIGNATURE, diffToText,
+} from '../lore';
 import LoreDiffView from './LoreDiffView';
 import LoreMergeResolver from './LoreMergeResolver';
 import LoreRevisionGraph from './LoreRevisionGraph';
@@ -14,9 +18,11 @@ import LoreStashDialog from './LoreStashDialog';
 import LoreApplyStashDialog from './LoreApplyStashDialog';
 import MetadataDialog from './MetadataDialog';
 import DependenciesDialog from './DependenciesDialog';
+import LoreBlameView from './LoreBlameView';
+import LoreActivityDialog from './LoreActivityDialog';
+import LoreLoginDialog from './LoreLoginDialog';
 import { showInExplorer, openInEditor, openInConsole } from '../utils/osActions';
 import { clipboard } from '../utils/clipboard';
-import { LoreTreeNode, LoreFileInfo, LoreFileHistoryEntry, LoreStash, LoreStashFile, StashInput, LoreBisectStep, LoreMetadataEntry } from '../lore';
 import './LoreRepositoryView.css';
 import './Toolbar.css';
 
@@ -25,18 +31,22 @@ interface LoreRepositoryViewProps {
   isActiveTab: boolean;
   onTabStatusChange?: (status: { ahead: number; behind: number } | null) => void;
   refreshSignal?: number;
+  /** Open another working copy in its own tab. */
+  onOpenRepository?: (repoPath: string) => void;
 }
 
 const CODE_COLORS: Record<string, string> = {
   A: 'var(--success-color)',
   M: 'var(--accent-color)',
   D: 'var(--danger-color)',
+  R: 'var(--warning-color)',
+  C: 'var(--success-color)',
 };
 
 // Intrinsic keys returned by `metadata get` that aren't user-editable attributes.
-const BRANCH_SYSTEM_KEYS = new Set(['name', 'creator', 'created', 'protect']);
-const REVISION_SYSTEM_KEYS = new Set(['Branch', 'Date', 'Revision', 'Signature', 'Merge', 'Parent', 'Author', 'Message']);
-const REPO_SYSTEM_KEYS = new Set(['name', 'description', 'default-branch', 'default-branch-name', 'creator', 'created']);
+const BRANCH_SYSTEM_KEYS = new Set(['id', 'name', 'category', 'creator', 'created', 'protect', 'archived', 'restored', 'scope']);
+const REVISION_SYSTEM_KEYS = new Set(['branch', 'timestamp', 'message', 'created-by', 'committed-by', 'merged-by', 'cherry-picked-from', 'reverted-from']);
+const REPO_SYSTEM_KEYS = new Set(['name', 'description', 'default-branch', 'default-branch-name', 'creator', 'created', 'unmergeable']);
 
 function changeColor(code: string): string {
   return CODE_COLORS[code[0]?.toUpperCase()] || 'var(--text-secondary)';
@@ -55,24 +65,54 @@ function formatBytes(n: number): string {
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function plural(n: number, noun: string): string {
+  return `${n} ${noun}${n === 1 ? '' : 's'}`;
+}
+
+/** What a commit contained, e.g. "Committed revision 5: 2 modified, 1 added · 1.2 MB (1.0 MB already stored)". */
+function commitSummary({ revision, stats }: LoreCommitResult): string {
+  const text = `Committed revision ${revision.number}`;
+  if (!stats) return text;
+  const counts = ([['modified', stats.modified], ['added', stats.added], ['deleted', stats.deleted], ['moved', stats.moved]] as const)
+    .filter(([, n]) => n > 0).map(([label, n]) => `${n} ${label}`).join(', ');
+  const stored = stats.deduplicatedBytes > 0 ? ` (${formatBytes(stats.deduplicatedBytes)} already stored)` : '';
+  return `${text}${counts ? `: ${counts}` : ''}${stats.fileBytes ? ` · ${formatBytes(stats.fileBytes)}${stored}` : ''}`;
+}
+
+const OPERATION_LABELS = { merge: 'Merging', revert: 'Reverting', 'cherry-pick': 'Cherry-picking' };
+const SYNC_LABELS = {
+  'in-sync': 'in sync', ahead: 'ahead', behind: 'behind', diverged: 'diverged', 'no-remote': 'not pushed',
+  offline: 'server unreachable', unauthorized: 'not logged in',
+};
+
 /**
  * Lore repository panel. Presents Lore's own model (numbered revisions, staged/unstaged split,
  * sync-to-remote state, branches, file locks) but reuses the git RepositoryView chrome
  * (toolbar, resizable sidebar, content viewer) so Lore tabs feel consistent with git tabs.
  */
-function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshSignal = 0 }: LoreRepositoryViewProps) {
-  const { showAlert, showConfirm } = useAlert();
-  const { client, status, history, branches, locks, links, layers, graph, tree, stashStore, stashes, view, isLoading, error, commandState, refresh } = useLore({
+function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshSignal = 0, onOpenRepository }: LoreRepositoryViewProps) {
+  const { showAlert, showConfirm, showPrompt } = useAlert();
+  const { client, status, history, branches, locks, links, layers, graph, tree, stashStore, stashes, view, activity, live, outdatedVersion, isLoading, error, commandState, refresh } = useLore({
     repoPath,
+    isActive: isActiveTab,
     onError: (err) => showAlert(err.message, 'Lore error'),
   });
 
-  const lockedPaths = new Set(locks.map(l => l.path));
+  const lockList = locks ?? [];
+  const lockedPaths = new Set(lockList.map(l => l.path));
 
   const [commitMessage, setCommitMessage] = useState('');
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [diffText, setDiffText] = useState<string>('');
+  const [diffBinary, setDiffBinary] = useState(false);
   const [diffLoading, setDiffLoading] = useState(false);
+  // What the diff pane shows; the text is loaded by an effect. A moved file needs both its paths.
+  const [diffRequest, setDiffRequest] = useState<{ paths: string[]; source?: string; target?: string } | null>(null);
+  const [ignoreWhitespace, setIgnoreWhitespace] = useState(false);
   const [working, setWorking] = useState(false);
   const [showNewBranch, setShowNewBranch] = useState(false);
   const [newBranchName, setNewBranchName] = useState('');
@@ -86,7 +126,12 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
   const [bisectStart, setBisectStart] = useState('');
   const [bisectEnd, setBisectEnd] = useState('');
   const [bisect, setBisect] = useState<LoreBisectStep | null>(null);
-  const [branchDiff, setBranchDiff] = useState<{ source: string; target: string; sourceRevision?: string; targetRevision?: string; files: LoreFileChange[] } | null>(null);
+  const [branchDiff, setBranchDiff] = useState<import('../lore').LoreBranchDiff | null>(null);
+  const [lastCommit, setLastCommit] = useState<string | null>(null);
+  const [showActivity, setShowActivity] = useState(false);
+  const [showLogin, setShowLogin] = useState(false);
+  // Whether the changed files can be merged, by path (see the lock notice in the Changes view).
+  const [mergeability, setMergeability] = useState<Map<string, LoreUnmergeable>>(new Map());
   const [metaEditor, setMetaEditor] = useState<{
     title: string; subtitle?: string; entries: LoreMetadataEntry[]; readOnlyEntries: LoreMetadataEntry[];
     readOnly: boolean; onSave?: (pairs: [string, string][]) => Promise<void>;
@@ -107,6 +152,8 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
   const [fileHist, setFileHist] = useState<LoreFileHistoryEntry[]>([]);
   const [fileBinary, setFileBinary] = useState<boolean>(false);
   const [fileContent, setFileContent] = useState<string | null>(null);
+  const [fileLoading, setFileLoading] = useState<boolean>(false);
+  const [showBlame, setShowBlame] = useState<boolean>(false);
   // Media (image/audio) preview & diff for the selected file (used in both Files and Changes views).
   const [mediaKind, setMediaKind] = useState<LoreMediaKind | null>(null);
   const [mediaNewUrl, setMediaNewUrl] = useState<string | null>(null);
@@ -119,10 +166,33 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
   const [treeNodes, setTreeNodes] = useState<LoreTreeNode[]>([]);
   const [loadedDirs, setLoadedDirs] = useState<Set<string>>(new Set());
 
-  // Seed the lazy tree from the top-level load; reset expansion state on each refresh.
-  useEffect(() => { setTreeNodes(tree); setLoadedDirs(new Set()); }, [tree]);
+  // Each refresh brings the top level. Folders loaded before are loaded again too, since the
+  // tree view keeps them open.
+  const loadedDirsRef = useRef(loadedDirs);
+  loadedDirsRef.current = loadedDirs;
+  useEffect(() => {
+    const dirs = [...loadedDirsRef.current];
+    if (!client || !dirs.length) { setTreeNodes(tree); return; }
+    let cancelled = false;
+    (async () => {
+      const nodes = new Map(tree.map(n => [n.path, n]));
+      const loaded = new Set<string>();
+      for (let i = 0; i < dirs.length && !cancelled; i += 4) {
+        await Promise.all(dirs.slice(i, i + 4).map(async (dir) => {
+          const children = await client.tree(dir, 2).catch(() => null); // gone at this revision
+          if (!children) return;
+          loaded.add(dir);
+          for (const n of children) if (!nodes.has(n.path)) nodes.set(n.path, n);
+        }));
+      }
+      if (cancelled) return;
+      setTreeNodes([...nodes.values()]);
+      setLoadedDirs(loaded);
+    })();
+    return () => { cancelled = true; };
+  }, [client, tree]);
 
-  const lockOwners = new Map(locks.map(l => [l.path, l.owner]));
+  const lockOwners = new Map(lockList.map(l => [l.path, l.owner]));
   const statusByPath = new Map<string, string>();
   status?.unstaged.forEach(f => statusByPath.set(f.path, f.code));
   status?.staged.forEach(f => statusByPath.set(f.path, f.code));
@@ -143,10 +213,13 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
   const draggingContent = useRef(false);
 
   const busy = isLoading || working;
-  const ahead = status ? Math.max(0, status.local.number - status.remote.number) : 0;
-  const behind = status ? Math.max(0, status.remote.number - status.local.number) : 0;
+  const repoName = repoPath.split(/[\\/]/).filter(Boolean).pop() || repoPath;
+  const ahead = status?.ahead ?? 0;
+  const behind = status?.behind ?? 0;
+  // Synced to an older revision than the branch's latest.
+  const onOldRevision = !!status && status.local.signature !== status.latest.signature;
 
-  // Report ahead/behind to the tab indicator from the parsed sync state.
+  // Report ahead/behind to the tab indicator.
   const prevTabStatus = useRef<string>('');
   useEffect(() => {
     if (!onTabStatusChange) return;
@@ -217,7 +290,7 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
       await fn();
       await refresh(opts);
     } catch (err) {
-      showAlert(err instanceof Error ? err.message : String(err), 'Lore error');
+      showAlert(errorText(err), 'Lore error');
     } finally {
       setWorking(false);
     }
@@ -225,6 +298,40 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
 
   // Shared opts for non-working-tree-mutating actions (locks, push, metadata, protect, gc, …).
   const NO_SCAN = { scan: false } as const;
+
+  useEffect(() => {
+    if (!client || !diffRequest) return;
+    let cancelled = false;
+    setDiffLoading(true);
+    client.diff(diffRequest.paths, diffRequest.source, diffRequest.target, { ignoreWhitespace })
+      .then(
+        (files) => { if (!cancelled) { setDiffText(diffToText(files)); setDiffBinary(files.some(f => f.binary)); } },
+        (err) => { if (!cancelled) { setDiffText(''); showAlert(errorText(err), 'Lore diff error'); } },
+      )
+      .finally(() => { if (!cancelled) setDiffLoading(false); });
+    return () => { cancelled = true; setDiffLoading(false); };
+  }, [client, diffRequest, ignoreWhitespace, showAlert]);
+
+  // Files someone else could also be changing. New files can't clash with anyone's edits.
+  const editedPaths = useMemo(() => status
+    ? [...new Set([...status.unstaged, ...status.staged].filter(f => f.code !== 'A' && !f.path.endsWith('/')).map(f => f.from ?? f.path))].sort()
+    : [], [status]);
+  const editedKey = editedPaths.join('\n');
+  useEffect(() => {
+    if (!client || !editedKey) { setMergeability(new Map()); return; }
+    let cancelled = false;
+    client.unmergeable(editedKey.split('\n')).then(
+      (list) => { if (!cancelled) setMergeability(new Map(list.map(u => [u.path, u]))); },
+      () => { if (!cancelled) setMergeability(new Map()); },
+    );
+    return () => { cancelled = true; };
+  }, [client, editedKey]);
+  const unmergeableEdits = editedPaths.filter(p => mergeability.get(p)?.unmergeable);
+  const unmergeablePaths = new Set(unmergeableEdits);
+  const lockByPath = new Map(lockList.map(l => [l.path, l]));
+  // Without an answer from the server there's nothing to say about locks.
+  const needLock = locks ? unmergeableEdits.filter(p => !lockByPath.has(p)) : [];
+  const lockedByOthers = unmergeableEdits.filter(p => lockByPath.get(p)?.mine === false);
 
   const clearMedia = () => { setMediaKind(null); setMediaNewUrl(null); setMediaOldUrl(null); };
 
@@ -239,8 +346,10 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
     setSelectedStash(null);
     setSelectedPath(filePath);
     setHistoryDiff(false);
+    setDiffRequest(null);
     setDiffText('');
     clearMedia();
+    const change = [...(status?.staged ?? []), ...(status?.unstaged ?? []), ...(status?.conflicted ?? [])].find(f => f.path === filePath);
     const media = mediaMime(filePath);
     if (media) {
       // Working tree (new) vs the current committed revision (old) — an image/audio diff.
@@ -251,24 +360,21 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
       if (status?.local.number) {
         setMediaLoadingOld(true);
         try {
-          const oldB64 = await client!.readFileAtRevisionBase64(filePath, status.local.signature);
+          const oldB64 = await client!.readFileAtRevisionBase64(change?.from ?? filePath, status.local.signature);
           setMediaOldUrl(oldB64 ? `data:${media.mime};base64,${oldB64}` : null);
         } finally { setMediaLoadingOld(false); }
       }
       return;
     }
-    setDiffLoading(true);
-    try {
-      setDiffText(await client!.diffText([filePath]));
-    } catch (err) {
-      showAlert(err instanceof Error ? err.message : String(err), 'Lore diff error');
-    } finally {
-      setDiffLoading(false);
-    }
-  }, [client, showAlert, status]);
+    setDiffRequest({ paths: change?.from ? [change.from, filePath] : [filePath] });
+  }, [client, status]);
   const onSelectFile = useCallback((file: LoreFileChange) => onSelectFilePath(file.path), [onSelectFilePath]);
 
-  const doIgnore = (p: string, isDir: boolean) => runAction(async () => { client!.addToIgnore(isDir ? `${p}/` : p); });
+  const doIgnore = (p: string, isDir: boolean) => runAction(async () => { client!.ignorePath(p, isDir); });
+  const doIgnorePattern = async () => {
+    const pattern = await showPrompt('Pattern to add to .loreignore. Start it with / to match from the repository root only.', { title: 'Ignore Pattern', placeholder: '*.log' });
+    if (pattern?.trim()) runAction(async () => { client!.addToIgnore(pattern.trim()); });
+  };
   const absPath = (rel: string) => `${repoPath.replace(/[\\/]+$/, '')}/${rel}`;
 
   // --- multi-selection (Ctrl/Cmd toggle, Shift range) over the changed-files lists ---
@@ -292,6 +398,15 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
     paths.forEach(p => client!.deleteWorkingFile(p));
   });
 
+  // Lore doesn't detect moves made outside it. A deleted and an added file selected together can be
+  // recorded as one, which keeps the file's history.
+  const moveOf = (paths: string[]) => {
+    if (paths.length !== 2) return null;
+    const files = paths.map(p => status?.unstaged.find(f => f.path === p));
+    const from = files.find(f => f?.code === 'D')?.path, to = files.find(f => f?.code === 'A')?.path;
+    return from && to ? { from, to } : null;
+  };
+
   // Context menu for a changed-file (or its folder) row.
   const onChangeContextMenu = useCallback((e: React.MouseEvent, path: string, isDir: boolean, staged: boolean) => {
     e.preventDefault();
@@ -309,23 +424,26 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
       items.push({ label: 'Ignore folder', onClick: () => doIgnore(path, true) });
     } else {
       const n = targets.length > 1 ? ` (${targets.length})` : '';
+      const moved = staged ? null : moveOf(targets);
       items.push({ label: `${staged ? 'Unstage' : 'Stage'}${n}`, onClick: () => runAction(async () => { staged ? await client!.unstage(targets) : await client!.stage(targets); }) });
       items.push({ label: 'Lock', onClick: () => runAction(async () => { await client!.lockAcquire(targets); }, NO_SCAN) });
       items.push({ label: 'Unlock', onClick: () => runAction(async () => { await client!.lockRelease(targets); }, NO_SCAN) });
+      if (moved) items.push({ label: 'Stage as Move', onClick: () => runAction(async () => { await client!.stageMove(moved.from, moved.to); }) });
       if (!staged) items.push({ label: `Discard${n}`, onClick: () => runAction(async () => { await client!.discard(targets); }) });
       items.push({ label: `Stash${n}`, onClick: () => doStashSelected(targets) });
       items.push({ separator: true });
-      items.push({ label: `Ignore file${n}`, onClick: () => runAction(async () => { targets.forEach(p => client!.addToIgnore(p)); }) });
+      items.push({ label: `Ignore file${n}`, onClick: () => runAction(async () => { targets.forEach(p => client!.ignorePath(p, false)); }) });
       if (ext) items.push({ label: `Ignore *.${ext}`, onClick: () => runAction(async () => { client!.addToIgnore(`*.${ext}`); }) });
-      items.push({ label: 'Ignore custom pattern…', onClick: () => { const p = window.prompt('Ignore pattern (.loreignore):'); if (p && p.trim()) runAction(async () => { client!.addToIgnore(p.trim()); }); } });
+      items.push({ label: 'Ignore custom pattern…', onClick: doIgnorePattern });
       if (!staged) items.push({ separator: true }, { label: `Delete${n}`, danger: true, onClick: () => doDeleteMany(targets) });
     }
     setMenu({ x: e.clientX, y: e.clientY, items });
-  }, [selection, onSelectFilePath, client]);
+  }, [selection, onSelectFilePath, client, status]);
 
   // Context menu for a Files-tree row.
   const onFileTreeContextMenu = useCallback((e: React.MouseEvent, path: string, isDir: boolean) => {
     e.preventDefault();
+    const x = e.clientX, y = e.clientY;
     const ext = path.includes('.') ? path.split('.').pop() : '';
     const items: LoreMenuItem[] = [
       { label: 'Show in File Explorer', onClick: () => showInExplorer(absPath(path)) },
@@ -339,7 +457,8 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
       items.push({ separator: true });
       items.push({ label: 'Ignore folder', onClick: () => doIgnore(path, true) });
     } else {
-      if (!client!.isFetched(path)) {
+      const fetched = client!.isFetched(path);
+      if (!fetched) {
         items.push({ label: 'Check out (fetch to disk)', onClick: () => doCheckout(path, false) });
         items.push({ separator: true });
       }
@@ -347,29 +466,93 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
       items.push({ label: 'File Metadata…', onClick: () => openFileMetadata(path) });
       items.push({ label: 'Lock', onClick: () => runAction(async () => { await client!.lockAcquire([path]); }, NO_SCAN) });
       items.push({ label: 'Unlock', onClick: () => runAction(async () => { await client!.lockRelease([path]); }, NO_SCAN) });
+      items.push({ label: 'Mergeability…', disabled: !fetched, onClick: () => openMergeabilityMenu(x, y, path) });
+      items.push({ separator: true });
       items.push({ label: 'Ignore file', onClick: () => doIgnore(path, false) });
       if (ext) items.push({ label: `Ignore *.${ext}`, onClick: () => runAction(async () => { client!.addToIgnore(`*.${ext}`); }) });
-      items.push({ label: 'Ignore custom pattern…', onClick: () => { const p = window.prompt('Ignore pattern (.loreignore):'); if (p && p.trim()) runAction(async () => { client!.addToIgnore(p.trim()); }); } });
+      items.push({ label: 'Ignore custom pattern…', onClick: doIgnorePattern });
     }
-    setMenu({ x: e.clientX, y: e.clientY, items });
-  }, [client]);
+    setMenu({ x, y, items });
+  }, [client, status]);
+
+  // Whether a file can be merged: its own setting wins over the repository's list of file types.
+  const openMergeabilityMenu = async (x: number, y: number, path: string) => {
+    try {
+      const [now] = await client!.unmergeable([path]);
+      const mark = (on: boolean, label: string) => `${on ? '● ' : '○ '}${label}`;
+      const set = (decision: 'set' | 'clear' | 'auto') => runAction(() => client!.setUnmergeable([path], decision), NO_SCAN);
+      const own = now?.source === 'file';
+      setMenu({ x, y, items: [
+        { label: mark(own && now.unmergeable, 'Unmergeable (lock before editing)'), onClick: () => set('set') },
+        { label: mark(own && !now.unmergeable, 'Mergeable'), onClick: () => set('clear') },
+        { label: mark(!own, `Decided by file type${!own && now?.unmergeable ? ' (unmergeable)' : ''}`), onClick: () => set('auto') },
+        { separator: true },
+        { label: 'Unmergeable File Types…', onClick: editUnmergeableTypes },
+      ] });
+    } catch (err) { showAlert(errorText(err), 'Lore error'); }
+  };
+
+  const editUnmergeableTypes = async () => {
+    try {
+      const now = (await client!.repositoryMetadataGet()).find(e => e.key === 'unmergeable')?.value ?? '';
+      const answer = await showPrompt(
+        'File extensions that can\'t be merged, separated by commas. ugit asks you to lock these files when you change them. This applies to everyone using the repository.',
+        { title: 'Unmergeable File Types', defaultValue: now, placeholder: 'uasset, umap, png, fbx' });
+      if (answer === null) return;
+      const types = [...new Set(answer.split(/[\s,;]+/).map(s => s.replace(/^\*?\./, '').toLowerCase()).filter(Boolean))].join(',');
+      if (types === now) return;
+      runAction(async () => {
+        if (types) await client!.repositoryMetadataSet([['unmergeable', types]]);
+        else await client!.repositoryMetadataClear(['unmergeable']);
+      }, NO_SCAN);
+    } catch (err) { showAlert(errorText(err), 'Lore error'); }
+  };
 
   const doGc = () => runAction(async () => { await client!.gc(); showAlert('Garbage collection complete.', 'Repository GC'); }, NO_SCAN);
-  const doInstances = async () => { const out = await client!.instances(); showAlert(out.trim() || 'No registered instances.', 'Instances'); };
-  const doWatchEvents = async () => {
-    const ans = window.prompt('Watch repository events for how many seconds?', '30');
-    if (ans == null) return;
-    const secs = Math.max(1, Math.min(600, parseInt(ans, 10) || 30));
+  const doInstances = async () => {
+    try {
+      const list = await client!.instances();
+      showAlert(list.map(i => `${i.path}\n    ${i.branch} @ ${i.revision.slice(0, 8)}${i.stale ? ' (folder missing)' : ''}`).join('\n\n') || 'No registered instances.', 'Instances');
+    } catch (err) { showAlert(errorText(err), 'Lore error'); }
+  };
+  // Copy this working copy, local changes included, next to it or anywhere else.
+  const doCloneInstance = async () => {
+    const picked = await ipcRenderer.invoke('show-open-dialog', { properties: ['openDirectory', 'createDirectory'], title: 'Parent folder for the new working copy' });
+    if (picked.canceled || !picked.filePaths.length) return;
+    const name = await showPrompt('Folder name for the new working copy. It starts on the same revision, with your local changes.', { title: 'Clone Working Copy', defaultValue: `${repoName}-copy`, okLabel: 'Clone' });
+    if (!name?.trim()) return;
+    const target = `${picked.filePaths[0].replace(/[\\/]+$/, '')}/${name.trim()}`;
     setWorking(true);
     try {
-      const out = await client!.notificationSubscribe(secs);
-      showAlert(out.trim() || `No events in ${secs}s.`, 'Repository events');
+      try {
+        await client!.cloneInstance(target);
+      } catch (err) {
+        // Lore suggests copying when the drive can't share the files' data between folders.
+        if (/only an instance on a shared store/.test(errorText(err)))
+          throw new Error('Only a working copy that uses a shared store can be cloned this way, and this one has its own store. Clone the repository from its server instead, with "Use shared store" on.');
+        if (!/allow a copy/.test(errorText(err))) throw err;
+        const ok = await showConfirm('This drive can\'t share file data between folders, so every file has to be copied. That can take a while for a large repository, and other Lore commands wait until it\'s done.\n\nCopy the files?', 'Clone Working Copy');
+        if (!ok) return;
+        await client!.cloneInstance(target, true);
+      }
+      onOpenRepository?.(target);
     } catch (err) {
-      showAlert(err instanceof Error ? err.message : String(err), 'Lore error');
+      showAlert(errorText(err), 'Lore error');
     } finally { setWorking(false); }
   };
+  const doRenameRepository = async () => {
+    try {
+      const now = (await client!.repositoryMetadataGet()).find(e => e.key === 'name')?.value ?? '';
+      const name = await showPrompt('New name on the server. Existing working copies keep working; new clones use the new name.', { title: 'Rename Repository', defaultValue: now, okLabel: 'Rename' });
+      if (!name?.trim() || name.trim() === now) return;
+      runAction(() => client!.renameRepository(name.trim()), NO_SCAN);
+    } catch (err) { showAlert(errorText(err), 'Lore error'); }
+  };
+  const doLogout = () => runAction(async () => {
+    if (await showConfirm('Remove the stored login for this server?', 'Log Out')) await client!.logout();
+  }, NO_SCAN);
   const doResetToServer = () => runAction(async () => {
-    const ok = await showConfirm('Reset to server: discard ALL local modifications and sync to the latest remote revision?', 'Reset to server');
+    const ok = await showConfirm('Reset to server: discard ALL uncommitted changes and sync to the latest remote revision?', 'Reset to server');
     if (!ok) return;
     await client!.sync({ reset: true });
   });
@@ -392,15 +575,21 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
       { label: 'Copy Local Path', onClick: () => clipboard.writeText(repoPath) },
       { label: 'Copy Server URL', disabled: !url, onClick: () => url && clipboard.writeText(url) },
       { separator: true },
+      { label: 'Recent Activity…', onClick: () => setShowActivity(true) },
       { label: 'Repository Metadata…', onClick: openRepositoryMetadata },
+      { label: 'Unmergeable File Types…', onClick: editUnmergeableTypes },
       { label: 'Find Revision…', onClick: doFindRevision },
       { label: 'Repository Info…', onClick: doRepositoryInfo },
       { label: 'Verify Repository', onClick: doVerify },
+      { label: 'Rename Repository…', onClick: doRenameRepository },
       { separator: true },
       { label: 'Run Garbage Collection', onClick: doGc },
       { label: 'List Instances…', onClick: doInstances },
+      { label: 'Clone Working Copy…', onClick: doCloneInstance },
       { label: 'Clean Working Directory…', onClick: doClean },
-      { label: 'Watch Events…', onClick: doWatchEvents },
+      { separator: true },
+      { label: 'Log In to Server…', disabled: !url, onClick: () => setShowLogin(true) },
+      { label: 'Log Out', disabled: !url, onClick: doLogout },
       { separator: true },
       { label: 'Reset to Server…', danger: true, onClick: doResetToServer },
     ] });
@@ -411,7 +600,7 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
     if (!status) return [];
     const pick = (list: typeof status.unstaged, staged: boolean) => list
       .filter(f => !f.path.endsWith('/') && (!filter || filter.has(f.path)))
-      .map(f => ({ path: f.path, change: f.code, staged }));
+      .map(f => ({ path: f.path, change: f.code, staged, from: f.from }));
     return [...pick(status.unstaged, false), ...pick(status.staged, true)];
   };
   const doStashAll = () => {
@@ -430,7 +619,7 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
       await stashStore.create({ message, description, branch: status?.branch ?? '', files: stashDialog.files, keep });
       await refresh();
     } catch (err) {
-      showAlert(err instanceof Error ? err.message : String(err), 'Stash error');
+      showAlert(errorText(err), 'Stash error');
     }
   };
   const applyStash = (id: string, pop: boolean) => runAction(async () => { await stashStore!.apply(id, pop); });
@@ -444,11 +633,12 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
       });
     });
   };
-  const renameStash = (s: LoreStash) => {
-    const m = window.prompt('Stash description:', s.message);
+  const renameStash = async (s: LoreStash) => {
+    const m = await showPrompt('Description:', { title: 'Rename Stash', defaultValue: s.message });
     if (m === null) return;
-    const d = window.prompt('Details (optional):', s.description) ?? s.description;
-    runAction(async () => { stashStore!.rename(s.id, m.trim() || s.message, d); });
+    const d = await showPrompt('Details (optional):', { title: 'Rename Stash', defaultValue: s.description, multiline: true });
+    if (d === null) return;
+    runAction(async () => { stashStore!.rename(s.id, m.trim() || s.message, d); }, NO_SCAN);
   };
   // Single click shows the stash's contents (does not apply it).
   const onSelectStash = (s: LoreStash) => {
@@ -482,24 +672,23 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
   const doBranchDiff = (source: string) => runAction(async () => {
     const target = status?.branch;
     if (!target) return;
-    const r = await client!.branchDiff(target, source);
+    const result = await client!.branchDiff(target, source);
     setViewMode('changes');
     setSelectedPath(null); setRevDetail(null); setSelectedStash(null); setTreeFile(null);
-    setBranchDiff({ source, target, sourceRevision: r.sourceRevision, targetRevision: r.targetRevision, files: r.files });
+    setBranchDiff(result);
   }, NO_SCAN);
 
-  const onSelectBranchDiffFile = useCallback(async (path: string) => {
-    if (!branchDiff) return;
-    setSelectedPath(path);
-    setDiffLoading(true);
-    try {
-      setDiffText(await client!.diffText([path], branchDiff.targetRevision, branchDiff.sourceRevision));
-    } catch (err) {
-      showAlert(err instanceof Error ? err.message : String(err), 'Lore diff error');
-    } finally {
-      setDiffLoading(false);
-    }
-  }, [client, branchDiff, showAlert]);
+  // The branch's own changes: from where it split off, not from the other branch's latest.
+  const onSelectBranchDiffFile = (file: LoreFileChange) => {
+    setSelectedPath(file.path);
+    clearMedia();
+    setDiffText('');
+    setDiffRequest({
+      paths: file.from ? [file.from, file.path] : [file.path],
+      source: branchDiff?.baseRevision ?? branchDiff?.targetRevision,
+      target: branchDiff?.sourceRevision,
+    });
+  };
 
   // Open a key/value metadata editor for a branch (intrinsic keys shown read-only).
   const openBranchMetadata = async (branch: string) => {
@@ -519,10 +708,10 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
             await client!.branchMetadataSet(branch, pairs);
             if (removed.length) await client!.branchMetadataClear(branch, removed);
             await refresh(NO_SCAN);
-          } catch (err) { showAlert(err instanceof Error ? err.message : String(err), 'Lore metadata error'); }
+          } catch (err) { showAlert(errorText(err), 'Lore metadata error'); }
         },
       });
-    } catch (err) { showAlert(err instanceof Error ? err.message : String(err), 'Lore metadata error'); }
+    } catch (err) { showAlert(errorText(err), 'Lore metadata error'); }
   };
 
   // Edit metadata on the staged revision (only the staged, not-yet-committed revision is editable).
@@ -538,13 +727,19 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
         readOnly: false,
         onSave: async (pairs) => {
           try {
-            await client!.revisionMetadataClear(); // revisions support only clear-all, so reset then re-set
+            const keys = new Set(pairs.map(([k]) => k));
+            if (editable.some(e => !keys.has(e.key))) {
+              // Revisions only support clearing everything, which would also take the record of
+              // what a pending revert or cherry-pick is doing.
+              if (status?.merge) throw new Error(`Metadata can't be removed while a ${status.merge.operation} is pending.`);
+              await client!.revisionMetadataClear();
+            }
             await client!.revisionMetadataSet(pairs);
             await refresh(NO_SCAN);
-          } catch (err) { showAlert(err instanceof Error ? err.message : String(err), 'Lore metadata error'); }
+          } catch (err) { showAlert(errorText(err), 'Lore metadata error'); }
         },
       });
-    } catch (err) { showAlert(err instanceof Error ? err.message : String(err), 'Lore metadata error'); }
+    } catch (err) { showAlert(errorText(err), 'Lore metadata error'); }
   };
 
   // View (read-only) the metadata stored on a committed revision.
@@ -557,7 +752,7 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
         readOnlyEntries: all.filter(e => REVISION_SYSTEM_KEYS.has(e.key)),
         readOnly: true,
       });
-    } catch (err) { showAlert(err instanceof Error ? err.message : String(err), 'Lore metadata error'); }
+    } catch (err) { showAlert(errorText(err), 'Lore metadata error'); }
   };
 
   // Edit repository-level metadata (intrinsic keys shown read-only).
@@ -578,10 +773,10 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
             await client!.repositoryMetadataSet(pairs);
             if (removed.length) await client!.repositoryMetadataClear(removed);
             await refresh(NO_SCAN);
-          } catch (err) { showAlert(err instanceof Error ? err.message : String(err), 'Lore metadata error'); }
+          } catch (err) { showAlert(errorText(err), 'Lore metadata error'); }
         },
       });
-    } catch (err) { showAlert(err instanceof Error ? err.message : String(err), 'Lore metadata error'); }
+    } catch (err) { showAlert(errorText(err), 'Lore metadata error'); }
   };
 
   // File metadata: editable only when the file is staged (set/clear act on the staged file);
@@ -603,10 +798,10 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
             await client!.fileMetadataClear(filePath); // files support only clear-all, so reset then re-set
             await client!.fileMetadataSet(filePath, pairs);
             await refresh(NO_SCAN);
-          } catch (err) { showAlert(err instanceof Error ? err.message : String(err), 'Lore metadata error'); }
+          } catch (err) { showAlert(errorText(err), 'Lore metadata error'); }
         } : undefined,
       });
-    } catch (err) { showAlert(err instanceof Error ? err.message : String(err), 'Lore metadata error'); }
+    } catch (err) { showAlert(errorText(err), 'Lore metadata error'); }
   };
 
   const doVerify = () => runAction(async () => {
@@ -615,12 +810,12 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
   }, NO_SCAN);
   const doRepositoryInfo = async () => {
     try { showAlert((await client!.repositoryInfo()).trim() || 'No info.', 'Repository info'); }
-    catch (err) { showAlert(err instanceof Error ? err.message : String(err), 'Lore error'); }
+    catch (err) { showAlert(errorText(err), 'Lore error'); }
   };
 
   // Find a revision by number or metadata (key or key=value) and open its detail.
   const doFindRevision = async () => {
-    const q = window.prompt('Find revision — enter a number, a metadata key, or key=value:');
+    const q = await showPrompt('Revision number, metadata key, or key=value:', { title: 'Find Revision', okLabel: 'Find' });
     if (q == null || !q.trim()) return;
     const query = q.trim();
     try {
@@ -631,7 +826,7 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
       setViewMode('changes');
       await onSelectRevision({ signature: sigs[0] });
       if (sigs.length > 1) showAlert(`${sigs.length} revisions matched; showing the first.`, 'Find revision');
-    } catch (err) { showAlert(err instanceof Error ? err.message : String(err), 'Lore error'); }
+    } catch (err) { showAlert(errorText(err), 'Lore error'); }
   };
 
   const onBranchMenu = (e: React.MouseEvent, branch: string) => {
@@ -656,16 +851,20 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
 
   // Revision (history / graph) context menu.
   const onRevisionMenu = (e: React.MouseEvent, rev: { signature: string; number: number; message: string }, isLatest: boolean) => {
+    // Syncing to a bare signature also moves to the branch it was made on. For a revision in this
+    // branch's own history, name the branch to stay on it.
+    const inHistory = history.some(h => h.signature === rev.signature);
+    const target = inHistory && status ? `${status.branch}@${rev.signature}` : rev.signature;
     e.preventDefault();
     const items: LoreMenuItem[] = [
-      { label: 'Sync to This Revision', onClick: () => runAction(async () => { await client!.sync({ revision: rev.signature }); }) },
-      { label: 'Reset Branch to Here…', danger: true, onClick: () => runAction(async () => { const ok = await showConfirm(`Reset ${status?.branch} to revision ${rev.number}?`, 'Reset branch'); if (ok) await client!.branchReset(rev.signature); }) },
-      { label: 'New Branch from Here…', onClick: () => { const name = window.prompt('New branch name:'); if (name && name.trim()) runAction(async () => { await client!.createBranch(name.trim()); await client!.branchReset(rev.signature, name.trim()); }); } },
+      { label: 'Sync to This Revision', onClick: () => runAction(async () => { await client!.sync({ revision: target }); }) },
+      { label: 'Reset Branch to Here…', danger: true, onClick: () => runAction(async () => { const ok = await showConfirm(`Reset ${status?.branch} to revision ${rev.number}? Later revisions that haven't been pushed are dropped from the branch.`, 'Reset branch'); if (ok) await client!.branchReset(rev.signature); }) },
+      { label: 'New Branch from Here…', disabled: !inHistory, onClick: async () => { const name = await showPrompt(`Name for the branch starting at revision ${rev.number}:`, { title: 'New Branch', okLabel: 'Create' }); if (name?.trim()) runAction(async () => { await client!.createBranchAt(name.trim(), rev.signature); }); } },
       { separator: true },
       { label: 'Cherry-pick', onClick: () => doCherryPick(rev.signature) },
       { label: 'Revert', onClick: () => doRevert(rev.signature) },
     ];
-    if (isLatest) items.push({ label: 'Amend Message…', onClick: () => { const m = window.prompt('New commit message:', rev.message); if (m && m.trim()) runAction(async () => { await client!.amend(m.trim()); }); } });
+    if (isLatest) items.push({ label: 'Amend Message…', onClick: async () => { const m = await showPrompt('Commit message:', { title: 'Amend Message', defaultValue: rev.message, multiline: true, okLabel: 'Amend' }); if (m?.trim()) runAction(async () => { await client!.amend(m.trim()); }, NO_SCAN); } });
     items.push({ label: 'View Metadata…', onClick: () => viewRevisionMetadata(rev.signature, rev.number) });
     items.push({ separator: true });
     items.push({ label: 'Copy Signature', onClick: () => clipboard.writeText(rev.signature) });
@@ -678,10 +877,11 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
     setSelectedStash(null);
     setRevDetail(null);
     setBranchDiff(null);
+    clearMedia();
     try {
       setRevDetail(await client!.revisionInfo(rev.signature));
     } catch (err) {
-      showAlert(err instanceof Error ? err.message : String(err), 'Lore revision error');
+      showAlert(errorText(err), 'Lore revision error');
     }
   }, [client, showAlert]);
 
@@ -696,7 +896,7 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
       });
       setLoadedDirs(prev => new Set(prev).add(dirPath));
     } catch (err) {
-      showAlert(err instanceof Error ? err.message : String(err), 'Lore tree error');
+      showAlert(errorText(err), 'Lore tree error');
     }
   }, [client, loadedDirs, showAlert]);
 
@@ -708,14 +908,14 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
     setSelectedPath(node.path);
     setRevDetail(null);
     setSelectedStash(null);
-    setDiffText('');
+    setDiffRequest(null);
     setFileInfo(null);
     setFileHist([]);
     setFileBinary(false);
     setFileContent(null);
     setHistoryDiff(false);
     clearMedia();
-    setDiffLoading(true);
+    setFileLoading(true);
     try {
       // Un-fetched files (sparse/bare clone) aren't on disk — stream their content from the store
       // at the current head revision instead of reading the (absent) working file.
@@ -745,7 +945,7 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
       setFileInfo(info);
       setFileHist(hist);
     } finally {
-      setDiffLoading(false);
+      setFileLoading(false);
     }
   }, [client, status]);
 
@@ -766,63 +966,55 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
       setMediaLoadingOld(true);
       try {
         const [newB64, oldB64] = await Promise.all([
-          client!.readFileAtRevisionBase64(treeFile.path, cur.signature),
-          prev ? client!.readFileAtRevisionBase64(treeFile.path, prev.signature) : Promise.resolve(null),
+          client!.readFileAtRevisionBase64(cur.path, cur.signature),
+          prev ? client!.readFileAtRevisionBase64(prev.path, prev.signature) : Promise.resolve(null),
         ]);
         setMediaNewUrl(newB64 ? `data:${media.mime};base64,${newB64}` : null);
         setMediaOldUrl(oldB64 ? `data:${media.mime};base64,${oldB64}` : null);
       } finally { setMediaLoadingOld(false); }
       return;
     }
-    setDiffLoading(true);
-    try {
-      setDiffText(await client!.diffText([treeFile.path], prev?.signature, cur.signature));
-    } catch (err) {
-      showAlert(err instanceof Error ? err.message : String(err), 'Lore diff error');
-    } finally {
-      setDiffLoading(false);
-    }
-  }, [client, treeFile, fileHist, showAlert]);
+    // The file may have had another name on either side.
+    setDiffText('');
+    setDiffRequest({ paths: [prev?.path ?? cur.path, cur.path], source: prev?.signature ?? ZERO_SIGNATURE, target: cur.signature });
+  }, [client, treeFile, fileHist]);
 
   // Diff a file as it changed in the detailed revision (revision vs its parent).
-  const onSelectRevFile = useCallback(async (path: string) => {
+  const onSelectRevFile = (file: LoreFileChange) => {
     if (!revDetail) return;
-    setSelectedPath(path);
+    setSelectedPath(file.path);
+    clearMedia();
     setDiffText('');
-    setDiffLoading(true);
-    try {
-      setDiffText(await client!.diffText([path], revDetail.revision.parent, revDetail.revision.signature));
-    } catch (err) {
-      showAlert(err instanceof Error ? err.message : String(err), 'Lore diff error');
-    } finally {
-      setDiffLoading(false);
-    }
-  }, [client, revDetail, showAlert]);
+    setDiffRequest({
+      paths: file.from ? [file.from, file.path] : [file.path],
+      source: revDetail.revision.parent ?? ZERO_SIGNATURE,
+      target: revDetail.revision.signature,
+    });
+  };
 
   const doSync = () => runAction(async () => {
     const r = await client!.sync();
     showAlert(
-      r.upToDate
-        ? `Already up to date (revision ${r.toRevision?.number ?? '?'}).`
-        : r.toRevision
-          ? `Synced ${r.branch ?? ''} to revision ${r.toRevision.number}.`.trim()
-          : (r.raw.trim() || 'Sync complete.'),
+      r.upToDate ? `Already up to date (revision ${r.toRevision?.number ?? '?'}).`
+        : r.hasConflicts ? 'The server\'s revisions conflict with yours. Resolve the conflicts in the Changes view, then commit to finish the merge.'
+        : r.merged ? `Merged the server's revisions with yours as revision ${r.toRevision?.number}. Push to share it.`
+        : `Synced ${r.branch} to revision ${r.toRevision?.number}.`,
       'Lore sync',
     );
+    if (r.hasConflicts) setViewMode('changes');
   });
 
   const doPush = () => runAction(async () => {
     const r = await client!.push();
-    if (r.pushed.length) {
-      const lines = r.pushed.map(p => `revision ${p.number} -> branch ${p.branch}`).join('\n');
-      const summary = r.bytes ? `Pushed ${r.pushed.length} revision(s) (${r.bytes}):\n${lines}` : `Pushed:\n${lines}`;
-      showAlert(summary, 'Lore push');
-    } else {
-      showAlert(r.raw.trim() || 'Nothing to push.', 'Lore push');
-    }
+    showAlert(
+      r.revisions
+        ? `Pushed ${plural(r.revisions, 'revision')} to ${r.branch}${r.head ? `, now at revision ${r.head.number}` : ''} (${formatBytes(r.bytes)} sent).`
+        : 'Nothing to push.',
+      'Lore push',
+    );
   }, NO_SCAN);
 
-  const doLock = (path: string) => runAction(async () => { await client!.lockAcquire([path]); }, NO_SCAN);
+  const doLockAll = (paths: string[]) => runAction(() => client!.lockAcquire(paths), NO_SCAN);
   const doUnlock = (path: string) => runAction(async () => { await client!.lockRelease([path]); }, NO_SCAN);
 
   // Bisect: a stateless step search. Start with a good (start) and bad (end) revision; each step
@@ -844,8 +1036,8 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
     setLinkForm({ path: '', url: '', src: '/' }); setShowAddLink(false);
   });
   const doLinkRemove = (linkPath: string) => runAction(async () => { await client!.linkRemove(linkPath); });
-  const doLinkUpdate = (linkPath: string) => {
-    const pin = window.prompt(`Re-pin link "${linkPath}" to (branch or revision; blank = latest on current branch):`, '');
+  const doLinkUpdate = async (linkPath: string) => {
+    const pin = await showPrompt(`Branch or revision to pin "${linkPath}" to. Leave it empty for the latest on its current branch.`, { title: 'Re-pin Link', okLabel: 'Re-pin' });
     if (pin == null) return;
     runAction(async () => { await client!.linkUpdate(linkPath, pin.trim() || undefined); });
   };
@@ -857,60 +1049,50 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
   const doLayerRemove = (path: string, repo?: string) => runAction(async () => { await client!.layerRemove(path, repo); });
 
   const doSwitchBranch = (name: string) => { if (name !== status?.branch) runAction(async () => { await client!.switchBranch(name); }); };
+  const reportOperation = (r: LoreMergeResult, done: string, what: string) => {
+    if (r.hasConflicts) {
+      setViewMode('changes');
+      showAlert(`${what} stopped with ${plural(r.conflicted.length, 'conflict')}:\n${r.conflicted.join('\n')}\n\nResolve them, then commit to finish.`, `Lore ${what.toLowerCase()}`);
+    } else {
+      showAlert(r.committed ? `${done} as revision ${r.revision?.number}.` : 'There was nothing to change.', `Lore ${what.toLowerCase()}`);
+    }
+  };
   const doMerge = (branch: string) => runAction(async () => {
-    const r = await client!.mergeStart(branch);
-    showAlert(
-      r.committed
-        ? `Merged ${branch} (clean, auto-committed).`
-        : `Merge of ${branch} stopped with ${r.conflicted.length} conflict(s): ${r.conflicted.join(', ')}.\nResolve them, then Commit to finish.`,
-      'Lore merge',
-    );
+    reportOperation(await client!.mergeStart(status!.branch, branch), `Merged ${branch}`, 'Merge');
   });
   const op = status?.merge?.operation ?? 'merge';
   const doResolve = (path: string, side: 'mine' | 'theirs') => runAction(async () => { await client!.conflictResolve(op, [path], side); });
   const doMergeAbort = () => runAction(async () => { await client!.conflictAbort(op); });
-  const doRevert = (sig: string) => runAction(async () => {
-    const r = await client!.revert(sig);
-    showAlert(r.committed ? 'Revert committed.' : `Revert stopped with ${r.conflicted.length} conflict(s) — resolve, then commit.`, 'Lore revert');
-  });
-  const doCherryPick = (sig: string) => runAction(async () => {
-    const r = await client!.cherryPick(sig);
-    showAlert(r.committed ? 'Cherry-pick committed.' : `Cherry-pick stopped with ${r.conflicted.length} conflict(s) — resolve, then commit.`, 'Lore cherry-pick');
-  });
+  const doRevert = (sig: string) => runAction(async () => { reportOperation(await client!.revert(sig), 'Reverted', 'Revert'); });
+  const doCherryPick = (sig: string) => runAction(async () => { reportOperation(await client!.cherryPick(sig), 'Cherry-picked', 'Cherry-pick'); });
   const doCreateBranch = () => runAction(async () => {
     const name = newBranchName.trim();
     if (!name) throw new Error('Branch name is required');
-    await client!.createBranch(name);
-    await client!.switchBranch(name);
+    await client!.createBranch(name); // also switches to it
     setNewBranchName('');
     setShowNewBranch(false);
   });
 
-  const startEditView = () => { setViewDraft(view ?? '**\n!path/**\n'); setEditingView(true); };
+  const startEditView = () => { setViewDraft(view ?? '/*\n!/folder/\n'); setEditingView(true); };
   const doSaveView = () => runAction(async () => {
-    await client!.writeView(viewDraft);
+    await client!.applyView(viewDraft);
     setEditingView(false);
   });
 
-  // Check out (materialize) an un-fetched path from the Files view: add it to the sparse view and
-  // sync. `sync --reset` is additive — it fetches the newly-included path without dropping anything
-  // already on disk — so this is safe even when the current view is unknown/empty.
+  // Check out (materialize) an un-fetched path from the Files view. Files already on disk are
+  // left alone, local edits included.
   const doCheckout = (p: string, isDir: boolean) => runAction(async () => {
-    const include = isDir ? `!${p}/**` : `!${p}`;
-    const lines = ((await client!.readView()) ?? '').split('\n').map(s => s.trim()).filter(Boolean);
-    if (!lines.includes('**')) lines.unshift('**'); // exclude-all base, so the `!` re-includes mean something
-    if (!lines.includes(include)) lines.push(include);
-    await client!.writeView(lines.join('\n'));
-    await client!.sync({ reset: true });
+    if (!(await client!.checkOut(p, isDir))) showAlert(isDir ? 'Everything in this folder is already on disk.' : 'This file is already on disk.', 'Check out');
   });
 
   const stageAll = () => runAction(async () => { await client!.stage((status?.unstaged ?? []).map(f => f.path)); });
   const doCommit = () => runAction(async () => {
     const msg = commitMessage.trim()
-      || (status?.merge?.inProgress ? `Merge ${status.merge.incoming?.slice(0, 8) ?? ''}`.trim() : '');
+      || (status?.merge ? `${{ merge: 'Merge', revert: 'Revert', 'cherry-pick': 'Cherry-pick' }[status.merge.operation]} ${status.merge.incoming?.slice(0, 8) ?? ''}`.trim() : '');
     if (!msg) throw new Error('Commit message is required');
-    await client!.commit(msg);
+    const result = await client!.commit(msg);
     setCommitMessage('');
+    setLastCommit(result && commitSummary(result));
   });
 
   if (error && !status) {
@@ -920,14 +1102,19 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
           <h3>Lore error</h3>
           <pre style={{ whiteSpace: 'pre-wrap' }}>{error}</pre>
           <button className="lore-mini-btn" onClick={() => refresh()}>Retry</button>
+          {outdatedVersion && <p>This is {outdatedVersion}. ugit needs Lore {LORE_MIN_VERSION} or newer; update it in Settings → Lore.</p>}
         </div>
       </div>
     );
   }
 
   const lastCommand = commandState.length > 0 ? commandState[commandState.length - 1].command : '';
-  const repoName = repoPath.split(/[\\/]/).filter(Boolean).pop() || repoPath;
   const serverUrl = client ? client.serverUrl() : null;
+  const whitespaceToggle = (
+    <label style={{ fontSize: 11, fontWeight: 'normal', cursor: 'pointer', whiteSpace: 'nowrap' }}>
+      <input type="checkbox" checked={ignoreWhitespace} onChange={(e) => setIgnoreWhitespace(e.target.checked)} style={{ verticalAlign: 'middle' }} /> Ignore whitespace
+    </label>
+  );
 
   return (
     <div className="repository-view">
@@ -963,11 +1150,14 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
         </div>
         <div className="toolbar-separator" />
         {status && (
-          <div className={`lore-sync-gauge ${status.syncState}`} title={`local revision ${status.local.number}, remote revision ${status.remote.number} (${status.syncState})`}>
-            <span className="lore-sync-num">{status.local.number}</span>
-            <span className="lore-sync-arrow">{ahead > 0 && behind > 0 ? '⇄' : ahead > 0 ? '↑' : behind > 0 ? '↓' : '='}</span>
-            <span className="lore-sync-num">{status.remote.number}</span>
-            <span className="lore-sync-state">{status.syncState}</span>
+          <div className={`lore-sync-gauge ${status.syncState}`}
+            title={`local revision ${status.latest.number}, remote revision ${status.remote.number} (${SYNC_LABELS[status.syncState]})${onOldRevision ? `\nThe working copy is on revision ${status.local.number}. Sync to return to the latest.` : ''}`}>
+            <button className={`lore-live ${live ? 'on' : ''}`} onClick={() => setShowActivity(true)}
+              aria-label="Recent activity" title={live ? 'Live: updates as others push and lock. Click for recent activity.' : 'Not receiving updates from the server. Click for recent activity.'} />
+            <span className="lore-sync-num">{status.latest.number}</span>
+            <span className="lore-sync-arrow">{ahead > 0 && behind > 0 ? '⇄' : ahead > 0 ? '↑' : behind > 0 ? '↓' : status.syncState === 'in-sync' ? '=' : '·'}</span>
+            <span className="lore-sync-num">{status.remote.number || '–'}</span>
+            <span className="lore-sync-state">{SYNC_LABELS[status.syncState]}</span>
           </div>
         )}
         {commandState.length > 0 &&
@@ -990,7 +1180,7 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
                 {serverUrl && <div className="lore-info-line"><span className="lore-info-key">Server:</span> <span className="lore-info-origin">{serverUrl}</span></div>}
                 <div className="lore-info-line">
                   <span className="lore-info-key">Branch:</span> <span className="lore-info-branch">{status.branch}</span>
-                  <span className={`lore-badge ${status.syncState}`} style={{ marginLeft: 6 }}>rev {status.local.number} · {status.syncState}</span>
+                  <span className={`lore-badge ${status.syncState}`} style={{ marginLeft: 6 }}>rev {status.local.number}{onOldRevision ? ` of ${status.latest.number}` : ''} · {SYNC_LABELS[status.syncState]}</span>
                 </div>
               </div>
 
@@ -1028,21 +1218,27 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
                       onClick={(e) => { e.stopPropagation(); onBranchMenu(e, b.name); }}>⋯</button>
                   </div>
                 ))}
+                {(branches?.remoteOnly ?? []).map(b => (
+                  <div key={b.id} className="lore-row" style={{ opacity: 0.7 }} onClick={() => doSwitchBranch(b.name)} title="On the server only. Click to switch to it.">
+                    <span className="lore-row-name">{b.name}</span>
+                    <span className="lore-row-note">on server</span>
+                  </div>
+                ))}
                 {!branches?.local.length && <div className="lore-empty">no branches</div>}
               </div>
 
               <div className="lore-sidebar-section">
-                <div className="lore-section-header"><span>Locks {locks.length ? `(${locks.length})` : ''}</span></div>
-                {locks.length ? locks.map(l => (
-                  <div key={l.path} className="lore-row always-actions">
+                <div className="lore-section-header"><span>Locks {lockList.length ? `(${lockList.length})` : ''}</span></div>
+                {lockList.length ? lockList.map(l => (
+                  <div key={`${l.branch}:${l.path}`} className="lore-row always-actions">
                     <span title="Locked" style={{ color: 'var(--warning-color)' }}>🔒</span>
-                    <span className="lore-row-name" title={`by ${l.owner}`}>{l.path}</span>
-                    <span className="lore-lock-owner">{l.owner}</span>
+                    <span className="lore-row-name" title={`${l.path}\nlocked by ${l.owner}${l.branch ? ` on ${client!.nameOfBranch(l.branch)}` : ''}${l.lockedAt ? `\n${new Date(l.lockedAt).toLocaleString()}` : ''}`}>{l.path}</span>
+                    <span className="lore-lock-owner">{l.mine ? 'you' : l.owner === '<unknown>' ? '' : l.owner}</span>
                     <span className="lore-row-actions">
                       <button className="lore-mini-btn" disabled={busy} onClick={() => doUnlock(l.path)}>Release</button>
                     </span>
                   </div>
-                )) : <div className="lore-empty">no locked files</div>}
+                )) : <div className="lore-empty">{locks ? 'no locked files' : 'unknown (server unreachable)'}</div>}
               </div>
 
               <div className="lore-sidebar-section">
@@ -1075,14 +1271,15 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
                       style={{ minHeight: 72, fontFamily: 'monospace' }}
                       value={viewDraft}
                       onChange={(e) => setViewDraft(e.target.value)}
-                      placeholder={'**\n!src/**'}
+                      placeholder={'/*\n!/src/'}
                     />
                     <div style={{ fontSize: 11, color: 'var(--text-secondary)', margin: '4px 0' }}>
-                      gitignore-style: <code>**</code> excludes all, <code>!path/**</code> re-includes.
-                      Applies to clone &amp; future syncs (not a live re-checkout).
+                      gitignore-style: <code>/*</code> leaves everything out, <code>!/path/</code> brings a folder back.
+                      Empty checks out everything. Applying it fetches and removes files on disk right away;
+                      files with local edits are never removed.
                     </div>
                     <div style={{ display: 'flex', gap: 4 }}>
-                      <button className="lore-mini-btn" disabled={busy} onClick={doSaveView}>Save</button>
+                      <button className="lore-mini-btn" disabled={busy} onClick={doSaveView}>Apply</button>
                       <button className="lore-mini-btn" onClick={() => setEditingView(false)}>Cancel</button>
                     </div>
                   </div>
@@ -1110,7 +1307,7 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
                   </div>
                 )}
                 {links.map(l => (
-                  <div key={l.id} className="lore-row always-actions" title={`${l.linkPath} ← ${l.sourcePath}${l.revision ? ` @ ${l.revision.slice(0, 8)}` : ''}`}>
+                  <div key={l.linkPath} className="lore-row always-actions" title={`${l.linkPath} ← ${l.sourcePath}${l.branch ? ` on ${l.branch}` : ''}${l.revision ? ` @ ${l.revision.slice(0, 8)}` : ''}`}>
                     <span className="lore-row-name">{l.linkPath} ← {l.sourcePath}</span>
                     <span className="lore-row-actions">
                       <button className="lore-mini-btn" disabled={busy} onClick={() => doLinkUpdate(l.linkPath)}>Re-pin…</button>
@@ -1129,7 +1326,7 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
                 {showAddLayer && (
                   <div style={{ padding: '4px 10px 8px', display: 'flex', flexDirection: 'column', gap: 4 }}>
                     <input className="lore-new-branch-input" placeholder="mount path (e.g. overlay)" value={layerForm.path} onChange={(e) => setLayerForm({ ...layerForm, path: e.target.value })} />
-                    <input className="lore-new-branch-input" placeholder="repository id or name" value={layerForm.repo} onChange={(e) => setLayerForm({ ...layerForm, repo: e.target.value })} />
+                    <input className="lore-new-branch-input" placeholder="repository name, id or URL" value={layerForm.repo} onChange={(e) => setLayerForm({ ...layerForm, repo: e.target.value })} />
                     <input className="lore-new-branch-input" placeholder="source path (default /)" value={layerForm.src} onChange={(e) => setLayerForm({ ...layerForm, src: e.target.value })} />
                     <input className="lore-new-branch-input" placeholder="metadata key for matching (optional)" value={layerForm.meta} onChange={(e) => setLayerForm({ ...layerForm, meta: e.target.value })} />
                     <div style={{ display: 'flex', gap: 4 }}>
@@ -1139,10 +1336,10 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
                   </div>
                 )}
                 {layers.map((l, i) => (
-                  <div key={`${l.repository}:${i}`} className="lore-row always-actions" title={`${l.paths} @ ${l.revision.slice(0, 8)}`}>
-                    <span className="lore-row-name">{l.paths}</span>
+                  <div key={`${l.repository}:${i}`} className="lore-row always-actions" title={`${l.targetPath} ← ${l.sourcePath} of ${l.repository} @ ${l.revision.slice(0, 8)}${l.metadata ? `, matched by ${l.metadata}` : ''}`}>
+                    <span className="lore-row-name">{l.targetPath} ← {l.sourcePath}</span>
                     <span className="lore-row-actions">
-                      <button className="lore-mini-btn" disabled={busy} onClick={() => doLayerRemove(l.paths.split('->').pop()!.trim(), l.repository)}>Remove</button>
+                      <button className="lore-mini-btn" disabled={busy} onClick={() => doLayerRemove(l.targetPath, l.repository)}>Remove</button>
                     </span>
                   </div>
                 ))}
@@ -1194,11 +1391,22 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
 
             {/* Content: changes + commit | diff + history */}
             <div className="repo-content-viewer" style={{ width: `${100 - leftWidth}%`, display: 'flex', flexDirection: 'column' }}>
+              {outdatedVersion && (
+                <div className="lore-notice">
+                  <span>This is {outdatedVersion}, but ugit needs Lore {LORE_MIN_VERSION} or newer, so parts of this view may not work. Update it in Settings → Lore.</span>
+                </div>
+              )}
+              {status.syncState === 'unauthorized' && (
+                <div className="lore-notice">
+                  <span>You aren't logged in to this repository's server, or your account has no access.</span>
+                  <button className="lore-mini-btn" onClick={() => setShowLogin(true)}>Log in…</button>
+                </div>
+              )}
               {status.merge?.inProgress && (
                 <div className="lore-merge-banner">
                   <span>
-                    {{ merge: 'Merging', revert: 'Reverting', 'cherry-pick': 'Cherry-picking' }[status.merge.operation]}
-                    {status.merge.incoming ? <> — incoming <code>{status.merge.incoming.slice(0, 8)}</code></> : null}
+                    {OPERATION_LABELS[status.merge.operation]}
+                    {status.merge.incoming ? <> — revision <code>{status.merge.incoming.slice(0, 8)}</code></> : null}
                   </span>
                   <span>{status.conflicted.length > 0
                     ? `${status.conflicted.length} conflict(s) to resolve`
@@ -1249,7 +1457,15 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
                     <div className="horizontal-splitter-line" />
                   </div>
                   <div className="lore-detail-col">
-                    <div className="lore-detail-header">{treeFile ? treeFile.path : 'File'}</div>
+                    <div className="lore-detail-header" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <span style={{ flex: 1 }}>{treeFile ? treeFile.path : 'File'}</span>
+                      {treeFile && !historyDiff && !mediaKind && !fileBinary && fileHist.length > 0 && client!.isFetched(treeFile.path) && (
+                        <button className="lore-mini-btn" onClick={() => setShowBlame(b => !b)} title="Show who last changed each line">
+                          {showBlame ? 'Hide blame' : 'Blame'}
+                        </button>
+                      )}
+                      {historyDiff && !mediaKind && whitespaceToggle}
+                    </div>
                     {treeFile && fileInfo && (
                       <div className="lore-file-meta">
                         size <code>{fileInfo.size}</code> · status <code>{fileInfo.status || '-'}</code>
@@ -1259,7 +1475,7 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
                     )}
                     <div className="lore-diff-area">
                       {!treeFile ? <div className="lore-empty">Select a file to see its content and history.</div>
-                        : diffLoading ? <div className="lore-empty">Loading…</div>
+                        : fileLoading ? <div className="lore-empty">Loading…</div>
                         : historyDiff && mediaKind ? (
                           <>
                             <div style={{ display: 'flex', justifyContent: 'flex-end', padding: 4 }}>
@@ -1272,7 +1488,7 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
                             <div style={{ display: 'flex', justifyContent: 'flex-end', padding: 4 }}>
                               <button className="lore-mini-btn" onClick={() => setHistoryDiff(false)}>← file</button>
                             </div>
-                            <LoreDiffView diff={diffText} />
+                            {diffLoading ? <div className="lore-empty">Loading diff…</div> : <LoreDiffView diff={diffText} binary={diffBinary} />}
                           </>
                         ) : mediaKind ? (
                           <LoreMediaView kind={mediaKind} name={treeFile.path} readFile={readMediaFile} newUrl={mediaNewUrl} />
@@ -1292,6 +1508,9 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
                               Content-defined chunking — no text diff. Use the history below to see when it changed.
                             </div>
                           </div>
+                        ) : showBlame && fileHist.length > 0 && client!.isFetched(treeFile.path) ? (
+                          <LoreBlameView client={client!} path={treeFile.path} content={fileContent ?? ''}
+                            onSelectRevision={(signature) => { setViewMode('changes'); onSelectRevision({ signature }); }} />
                         ) : (
                           <pre className="lore-file-content">{fileContent ?? ''}</pre>
                         )}
@@ -1299,10 +1518,11 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
                     <div className="lore-history-area">
                       <div className="lore-detail-header">File history{treeFile ? `: ${treeFile.name}` : ''}</div>
                       {fileHist.length ? fileHist.map((h, i) => (
-                        <div key={`${h.signature}:${i}`} className="lore-history-row lore-row" onClick={() => onSelectFileHistory(i)} title="Diff this revision of the file">
+                        <div key={`${h.signature}:${i}`} className="lore-history-row lore-row" onClick={() => onSelectFileHistory(i)} title={[h.author, h.date, 'Click to see what changed'].filter(Boolean).join(' · ')}>
                           <span className="lore-code" style={{ color: changeColor(h.change) }}>{h.change}</span>
                           <span className="lore-history-num">{h.number}</span>
                           <span className="lore-row-name">{h.message}</span>
+                          <span className="lore-row-note">{h.author}</span>
                         </div>
                       )) : <div className="lore-empty">{treeFile ? 'no history' : 'select a file'}</div>}
                     </div>
@@ -1312,6 +1532,21 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
               <div className="lore-content-cols" style={{ flex: 1, minHeight: 0 }}
                 onMouseMove={onContentMouseMove} onMouseUp={onContentMouseUp} onMouseLeave={onContentMouseUp}>
                 <div className="lore-changes-col" style={{ width: `${contentLeftWidth}%`, flexShrink: 0 }}>
+                  {lockedByOthers.length > 0 && (
+                    <div className="lore-notice">
+                      <span title={lockedByOthers.join('\n')}>
+                        {lockedByOthers.length === 1 ? `${lockedByOthers[0]} can't be merged, and is locked by ${lockByPath.get(lockedByOthers[0])!.owner}.` : `${lockedByOthers.length} files you changed can't be merged, and are locked by other people.`} Check with them before you commit.
+                      </span>
+                    </div>
+                  )}
+                  {needLock.length > 0 && (
+                    <div className="lore-notice">
+                      <span title={needLock.join('\n')}>
+                        {needLock.length === 1 ? `${needLock[0]} can't be merged and isn't locked.` : `${needLock.length} files you changed can't be merged and aren't locked.`} Lock {needLock.length === 1 ? 'it' : 'them'} so nobody else edits {needLock.length === 1 ? 'it' : 'them'} meanwhile.
+                      </span>
+                      <button className="lore-mini-btn" disabled={busy} onClick={() => doLockAll(needLock)}>Lock</button>
+                    </div>
+                  )}
                   <div className="lore-changes-scroll">
                     {status.conflicted.length > 0 && (
                       <>
@@ -1341,7 +1576,7 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
                       changes={status.unstaged} busy={busy}
                       selection={selection} onRowClick={onRowClick}
                       onRowContextMenu={(e, path, isDir) => onChangeContextMenu(e, path, isDir, false)}
-                      lockedPaths={lockedPaths}
+                      lockedPaths={lockedPaths} unmergeablePaths={unmergeablePaths}
                     />
 
                     <div className="lore-changes-group-header"><span>Staged for commit</span></div>
@@ -1349,7 +1584,7 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
                       changes={status.staged} busy={busy}
                       selection={selection} onRowClick={onRowClick}
                       onRowContextMenu={(e, path, isDir) => onChangeContextMenu(e, path, isDir, true)}
-                      lockedPaths={lockedPaths}
+                      lockedPaths={lockedPaths} unmergeablePaths={unmergeablePaths}
                     />
                   </div>
                   <div className="lore-commit-box">
@@ -1365,12 +1600,13 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
                         onClick={doCommit}
                         disabled={busy || !status.staged.length || (!commitMessage.trim() && !status.merge?.inProgress)}
                       >
-                        {status.merge?.inProgress ? 'Complete merge' : 'Commit'} {status.staged.length ? `(${status.staged.length})` : ''}
+                        {status.merge ? `Complete ${status.merge.operation}` : 'Commit'} {status.staged.length ? `(${status.staged.length})` : ''}
                       </button>
                       <button className="lore-mini-btn" disabled={busy || !status.staged.length}
                         title="Edit key/value metadata on the staged revision" onClick={openStagedRevisionMetadata}>
                         Metadata…
                       </button>
+                      {lastCommit && <span className="lore-row-note" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }} title={lastCommit}>{lastCommit}</span>}
                     </div>
                   </div>
                 </div>
@@ -1383,7 +1619,7 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
                   <div className="lore-detail-header">
                     {selectedStash ? `Stash: ${selectedStash.message}`
                       : selectedPath ? `Diff: ${selectedPath}`
-                      : branchDiff ? `Branch diff: ${branchDiff.source} → ${branchDiff.target}`
+                      : branchDiff ? `Branch diff: ${branchDiff.sourceBranch} → ${branchDiff.targetBranch}`
                       : revDetail ? `Revision ${revDetail.revision.number}`
                       : 'Diff'}
                     {selectedPath && (revDetail || branchDiff) && (
@@ -1392,6 +1628,7 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
                     {branchDiff && !selectedPath && (
                       <button className="lore-mini-btn" style={{ marginLeft: 8 }} onClick={() => setBranchDiff(null)}>Close</button>
                     )}
+                    {selectedPath && !mediaKind && !selectedStash && <span style={{ marginLeft: 8 }}>{whitespaceToggle}</span>}
                   </div>
                   <div className="lore-diff-area">
                     {selectedStash ? (
@@ -1429,16 +1666,17 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
                     ) : selectedPath && mediaKind ? (
                       <LoreMediaView kind={mediaKind} name={selectedPath} readFile={readMediaFile} newUrl={mediaNewUrl} oldUrl={mediaOldUrl} loadingOld={mediaLoadingOld} />
                     ) : selectedPath ? (
-                      diffLoading ? <div className="lore-empty">Loading diff…</div> : <LoreDiffView diff={diffText} />
+                      diffLoading ? <div className="lore-empty">Loading diff…</div> : <LoreDiffView diff={diffText} binary={diffBinary} />
                     ) : branchDiff ? (
                       <div style={{ padding: 8 }}>
                         <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 6 }}>
-                          Changes on <strong>{branchDiff.source}</strong> not in <strong>{branchDiff.target}</strong> (since their common ancestor).
+                          Changes on <strong>{branchDiff.sourceBranch}</strong> not in <strong>{branchDiff.targetBranch}</strong> (since their common ancestor).
+                          {branchDiff.files.some(f => f.conflicted) && ' Files marked ! changed on both branches and may conflict.'}
                         </div>
                         <div className="lore-changes-group-header"><span>Changed files ({branchDiff.files.length})</span></div>
                         {branchDiff.files.length ? branchDiff.files.map(f => (
-                          <div key={f.path} className="lore-row" onClick={() => onSelectBranchDiffFile(f.path)} title={f.path}>
-                            <span className="lore-code" style={{ color: changeColor(f.code) }}>{f.code}</span>
+                          <div key={f.path} className="lore-row" onClick={() => onSelectBranchDiffFile(f)} title={f.from ? `${f.path}\nmoved from ${f.from}` : f.path}>
+                            <span className="lore-code" style={{ color: f.conflicted ? 'var(--danger-color)' : changeColor(f.code) }}>{f.conflicted ? '!' : f.code}</span>
                             <span className="lore-row-name">{f.path}</span>
                           </div>
                         )) : <div className="lore-empty">no differences</div>}
@@ -1446,16 +1684,16 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
                     ) : revDetail ? (
                       <div style={{ padding: 8 }}>
                         <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 6 }}>
-                          <div>{revDetail.revision.message}</div>
+                          <div style={{ whiteSpace: 'pre-wrap', color: 'var(--text-primary)' }}>{revDetail.revision.message}</div>
                           <div style={{ fontFamily: 'monospace' }}>sig {revDetail.revision.signature.slice(0, 12)}</div>
-                          {revDetail.revision.parent && <div style={{ fontFamily: 'monospace' }}>parent {revDetail.revision.parent.slice(0, 12)}</div>}
-                          <div>{revDetail.revision.date}</div>
+                          {revDetail.revision.parents.length > 0 && <div style={{ fontFamily: 'monospace' }}>{revDetail.revision.parents.length > 1 ? 'parents' : 'parent'} {revDetail.revision.parents.map(s => s.slice(0, 12)).join(', ')}</div>}
+                          <div>{[revDetail.revision.author, revDetail.revision.branch, revDetail.revision.date].filter(Boolean).join(' · ')}</div>
                         </div>
                         <div className="lore-changes-group-header"><span>Changed files ({revDetail.files.length})</span></div>
                         {revDetail.files.length ? revDetail.files.map(f => (
-                          <div key={f.path} className="lore-row" onClick={() => onSelectRevFile(f.path)}>
+                          <div key={f.path} className="lore-row" onClick={() => onSelectRevFile(f)}>
                             <span className="lore-code" style={{ color: changeColor(f.code) }}>{f.code}</span>
-                            <span className="lore-row-name" title={f.path}>{f.path}</span>
+                            <span className="lore-row-name" title={f.path}>{f.path}{f.from && <span className="lore-row-note"> ← {f.from}</span>}</span>
                           </div>
                         )) : <div className="lore-empty">no file changes</div>}
                       </div>
@@ -1471,10 +1709,11 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
                         className={`lore-history-row lore-row ${revDetail?.revision.signature === h.signature ? 'selected' : ''}`}
                         onClick={() => onSelectRevision(h)}
                         onContextMenu={(e) => onRevisionMenu(e, h, idx === 0)}
-                        title="Show revision detail"
+                        title={[h.author, h.branch, h.date].filter(Boolean).join(' · ')}
                       >
                         <span className="lore-history-num">{h.number}</span>
-                        <span className="lore-row-name">{h.message}</span>
+                        <span className="lore-row-name">{h.message.split('\n')[0]}</span>
+                        <span className="lore-row-note">{h.author}</span>
                         <button className="lore-row-menu" disabled={busy} title="Revision actions"
                           onClick={(e) => { e.stopPropagation(); onRevisionMenu(e, h, idx === 0); }}>⋯</button>
                       </div>
@@ -1525,6 +1764,18 @@ function LoreRepositoryView({ repoPath, isActiveTab, onTabStatusChange, refreshS
           path={depsPath}
           onClose={() => setDepsPath(null)}
           onError={(message) => showAlert(message, 'Lore dependency error')}
+        />
+      )}
+
+      {showActivity && client && (
+        <LoreActivityDialog client={client} activity={activity} live={live} onClose={() => setShowActivity(false)} />
+      )}
+
+      {showLogin && serverUrl && (
+        <LoreLoginDialog
+          serverUrl={serverUrl}
+          onClose={() => setShowLogin(false)}
+          onLoggedIn={() => { setShowLogin(false); client?.resetUser(); refresh(NO_SCAN); }}
         />
       )}
 

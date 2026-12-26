@@ -11,15 +11,13 @@ export {
   LoreClient,
   createLoreRepository,
   cloneLoreRepository,
-  cloneLoreRepositoryStreaming,
   listRemoteRepositories,
   loreLogin,
-  loreAuthList,
-  loreAuthInfo,
-  writeTempViewFile,
+  lorePathRule,
+  isLoreNotSupported,
   sharedStoreCreate,
   sharedStoreInfo,
   sharedStoreSetUseAutomatically,
 } from './LoreClient';
-export type { LoreClientOptions, LoreCommandStateCallback } from './LoreClient';
+export type { LoreClientOptions, LoreCloneOptions, LoreCommandStateCallback } from './LoreClient';
 export { resolveLoreBin, setLoreBinOverride, resolveLoreServerBin, setLoreServerOverride } from './resolveLoreBin';

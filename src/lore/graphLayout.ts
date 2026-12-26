@@ -1,6 +1,6 @@
 // Pure lane layout for a revision DAG (newest-first). Produces a column per revision and the
 // edges between a revision and each of its parents, so a component can draw a git-style graph.
-// Kept dependency-free (and free of Date.now/new Date) so it's deterministic and testable.
+// Kept dependency-free so it's deterministic and testable.
 
 import { LoreRevision } from './types';
 
@@ -25,15 +25,9 @@ export interface GraphLayout {
   laneCount: number;
 }
 
-/** Parse the RFC-2822-ish date Lore prints into a sortable number (0 if unparseable). */
-function dateKey(d: string): number {
-  const t = Date.parse(d);
-  return Number.isFinite(t) ? t : 0;
-}
-
 /**
  * Compute lane columns + edges for the given revisions. Input may be unordered (e.g. unioned
- * across branches); it's sorted newest-first by date, falling back to input order.
+ * across branches); it's sorted newest-first by time, falling back to input order.
  * @param remoteBySignature optional set of signatures known to exist on the remote, used to flag
  *        local-only revisions. When omitted, nothing is flagged local-only.
  */
@@ -41,7 +35,7 @@ export function computeGraphLayout(revisions: LoreRevision[], remoteSignatures?:
   // Stable newest-first sort.
   const order = revisions
     .map((rev, i) => ({ rev, i }))
-    .sort((a, b) => (dateKey(b.rev.date) - dateKey(a.rev.date)) || (a.i - b.i))
+    .sort((a, b) => (b.rev.time - a.rev.time) || (a.i - b.i))
     .map(x => x.rev);
 
   const rowOf = new Map<string, number>();

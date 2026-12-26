@@ -10,11 +10,19 @@ export function setLoreBinOverride(binPath: string | null | undefined): void {
   configuredBin = binPath && binPath.trim() ? binPath.trim() : null;
 }
 
+/** Where the install scripts put the binaries: ~/bin on Windows, ~/.local/bin elsewhere. */
+const INSTALL_DIRS = [path.join(os.homedir(), 'bin'), path.join(os.homedir(), '.local', 'bin')];
+
+function findInstalled(name: string): string | null {
+  const exe = process.platform === 'win32' ? `${name}.exe` : name;
+  return INSTALL_DIRS.map(dir => path.join(dir, exe)).find(file => fs.existsSync(file)) ?? null;
+}
+
 /**
  * Resolve the path to the `lore` executable. Order:
  *   1. The path configured in Settings → Lore (if set and it exists).
  *   2. LORE_BIN environment variable (explicit override).
- *   3. <home>/bin/lore[.exe] — where the install script drops it by default.
+ *   3. Where the install script puts it.
  *   4. bare 'lore' — relies on PATH (execFile will resolve it).
  */
 export function resolveLoreBin(): string {
@@ -23,11 +31,7 @@ export function resolveLoreBin(): string {
   const envBin = process.env.LORE_BIN;
   if (envBin && fs.existsSync(envBin)) return envBin;
 
-  const exe = process.platform === 'win32' ? 'lore.exe' : 'lore';
-  const homeBin = path.join(os.homedir(), 'bin', exe);
-  if (fs.existsSync(homeBin)) return homeBin;
-
-  return 'lore';
+  return findInstalled('lore') ?? 'lore';
 }
 
 // User-configured `loreserver` path (from Settings → Lore), mirrored for the sync resolver.
@@ -40,7 +44,7 @@ export function setLoreServerOverride(binPath: string | null | undefined): void 
 
 /**
  * Resolve the path to the `loreserver` executable. Order: Settings path → LORE_SERVER_BIN env →
- * <home>/bin/loreserver[.exe] → bare 'loreserver' (PATH).
+ * where the install script puts it → bare 'loreserver' (PATH).
  */
 export function resolveLoreServerBin(): string {
   if (configuredServerBin && fs.existsSync(configuredServerBin)) return configuredServerBin;
@@ -48,9 +52,5 @@ export function resolveLoreServerBin(): string {
   const envBin = process.env.LORE_SERVER_BIN;
   if (envBin && fs.existsSync(envBin)) return envBin;
 
-  const exe = process.platform === 'win32' ? 'loreserver.exe' : 'loreserver';
-  const homeBin = path.join(os.homedir(), 'bin', exe);
-  if (fs.existsSync(homeBin)) return homeBin;
-
-  return 'loreserver';
+  return findInstalled('loreserver') ?? 'loreserver';
 }

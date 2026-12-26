@@ -5,7 +5,7 @@ interface LoreRepositoryTreeProps {
   nodes: LoreTreeNode[];
   /** path -> lock owner. */
   lockOwners: Map<string, string>;
-  /** path -> change marker ('M' | 'A' | 'D' | '!' conflict). */
+  /** path -> change marker ('M' | 'A' | 'D' | 'R' | 'C' | '!' conflict). */
   statusByPath: Map<string, string>;
   /** File paths present in the repo tree but not materialized on disk (sparse/bare clone). */
   unfetchedPaths: Set<string>;
@@ -29,6 +29,7 @@ function formatBytes(n: number): string {
 
 const STATUS_COLOR: Record<string, string> = {
   M: 'var(--accent-color)', A: 'var(--success-color)', D: 'var(--danger-color)', '!': 'var(--danger-color)',
+  R: 'var(--warning-color)', C: 'var(--success-color)',
 };
 
 function buildTree(nodes: LoreTreeNode[]): TreeItem[] {

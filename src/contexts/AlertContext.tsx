@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useCallback, ReactNode } from 'react';
 import AlertDialog from '../components/AlertDialog';
 import ConfirmDialog from '../components/ConfirmDialog';
+import PromptDialog, { PromptOptions } from '../components/PromptDialog';
 
 interface AlertState {
   message: string;
@@ -13,9 +14,16 @@ interface ConfirmState {
   resolve: (value: boolean) => void;
 }
 
+interface PromptState extends PromptOptions {
+  message: string;
+  resolve: (value: string | null) => void;
+}
+
 interface AlertContextValue {
   showAlert: (message: string, title?: string) => void;
   showConfirm: (message: string, title?: string) => Promise<boolean>;
+  /** Ask for a piece of text. Resolves with null when cancelled. */
+  showPrompt: (message: string, options?: PromptOptions) => Promise<string | null>;
 }
 
 const AlertContext = createContext<AlertContextValue | undefined>(undefined);
@@ -35,6 +43,7 @@ interface AlertProviderProps {
 export function AlertProvider({ children }: AlertProviderProps) {
   const [alert, setAlert] = useState<AlertState | null>(null);
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
+  const [prompt, setPrompt] = useState<PromptState | null>(null);
 
   const showAlert = useCallback((message: string, title?: string) => {
     setAlert({ message, title });
@@ -60,8 +69,21 @@ export function AlertProvider({ children }: AlertProviderProps) {
     });
   }, []);
 
+  const showPrompt = useCallback((message: string, options?: PromptOptions): Promise<string | null> => {
+    return new Promise((resolve) => {
+      setPrompt({ ...options, message, resolve });
+    });
+  }, []);
+
+  const closePrompt = useCallback((value: string | null) => {
+    setPrompt((prev) => {
+      prev?.resolve(value);
+      return null;
+    });
+  }, []);
+
   return (
-    <AlertContext.Provider value={{ showAlert, showConfirm }}>
+    <AlertContext.Provider value={{ showAlert, showConfirm, showPrompt }}>
       {children}
       {alert && (
         <AlertDialog
@@ -76,6 +98,18 @@ export function AlertProvider({ children }: AlertProviderProps) {
           title={confirm.title}
           onConfirm={() => handleConfirmChoice(true)}
           onCancel={() => handleConfirmChoice(false)}
+        />
+      )}
+      {prompt && (
+        <PromptDialog
+          message={prompt.message}
+          title={prompt.title}
+          defaultValue={prompt.defaultValue}
+          placeholder={prompt.placeholder}
+          multiline={prompt.multiline}
+          okLabel={prompt.okLabel}
+          onSubmit={closePrompt}
+          onCancel={() => closePrompt(null)}
         />
       )}
     </AlertContext.Provider>

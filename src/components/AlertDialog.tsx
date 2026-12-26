@@ -19,7 +19,7 @@ function AlertDialog({ message, title = 'Message', onClose }: AlertDialogProps) 
           <div className="alert-dialog-message">{message}</div>
         </div>
         <div className="dialog-footer">
-          <button className="dialog-button dialog-button-primary" onClick={onClose}>
+          <button className="button-primary" onClick={onClose}>
             OK
           </button>
         </div>

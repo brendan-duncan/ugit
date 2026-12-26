@@ -11,8 +11,10 @@ const STASH_DIR = '.lore/stashes';
 export interface LoreStashFile {
   /** Repo-relative path. */
   path: string;
-  /** Change code at capture time: 'A' (added/untracked), 'M' (modified), 'D' (deleted). */
+  /** Change code at capture time: 'A' (added/untracked), 'M' (modified), 'D' (deleted), 'R' (moved). */
   change: string;
+  /** Where a moved file came from. */
+  from?: string;
   /** True if the file was staged when stashed. */
   staged: boolean;
   /** Blob filename under blobs/ holding the captured bytes (absent for deletions). */
@@ -33,7 +35,7 @@ export interface LoreStash {
 }
 
 /** A change to stash. */
-export interface StashInput { path: string; change: string; staged: boolean; }
+export interface StashInput { path: string; change: string; staged: boolean; from?: string; }
 
 export class LoreStashStore {
   constructor(private client: LoreClient) {}
@@ -66,18 +68,22 @@ export class LoreStashStore {
     const blobs = path.join(sdir, 'blobs');
     fs.mkdirSync(blobs, { recursive: true });
 
-    const manifestFiles: LoreStashFile[] = opts.files.map((f, i) => {
-      const entry: LoreStashFile = { path: f.path, change: f.change, staged: f.staged };
-      if (f.change.toUpperCase() !== 'D') {
-        try {
-          const data = fs.readFileSync(path.join(this.client.repoPath, f.path));
-          const blob = String(i);
-          fs.writeFileSync(path.join(blobs, blob), data);
-          entry.blob = blob;
-        } catch { /* file vanished — record the entry without bytes */ }
-      }
-      return entry;
-    });
+    let manifestFiles: LoreStashFile[];
+    try {
+      manifestFiles = opts.files.map((f, i) => {
+        const entry: LoreStashFile = { path: f.path, change: f.change, staged: f.staged, from: f.from };
+        if (f.change !== 'D') {
+          // Captured before anything is rolled back, so a file that can't be read stops the stash
+          // here rather than losing its changes below.
+          entry.blob = String(i);
+          fs.copyFileSync(path.join(this.client.repoPath, f.path), path.join(blobs, entry.blob));
+        }
+        return entry;
+      });
+    } catch (err) {
+      fs.rmSync(sdir, { recursive: true, force: true });
+      throw err;
+    }
 
     const stash: LoreStash = {
       id, message: opts.message, description: opts.description, branch: opts.branch,
@@ -86,12 +92,12 @@ export class LoreStashStore {
     fs.writeFileSync(path.join(sdir, 'manifest.json'), JSON.stringify(stash, null, 2));
 
     if (!opts.keep) {
-      const stagedPaths = opts.files.filter(f => f.staged).map(f => f.path);
-      if (stagedPaths.length) await this.client.unstage(stagedPaths);
-      const resetPaths = opts.files.filter(f => f.change.toUpperCase() !== 'A').map(f => f.path);
-      const addedPaths = opts.files.filter(f => f.change.toUpperCase() === 'A').map(f => f.path);
-      if (resetPaths.length) await this.client.discard(resetPaths);
-      addedPaths.forEach(p => this.client.deleteWorkingFile(p));
+      const staged = opts.files.filter(f => f.staged).map(f => f.path);
+      if (staged.length) await this.client.unstage(staged);
+      // Resetting a moved file moves it back.
+      const tracked = opts.files.filter(f => f.change !== 'A' && f.change !== 'C').map(f => f.path);
+      if (tracked.length) await this.client.discard(tracked);
+      opts.files.filter(f => f.change === 'A' || f.change === 'C').forEach(f => this.client.deleteWorkingFile(f.path));
     }
   }
 
@@ -100,15 +106,25 @@ export class LoreStashStore {
     const sdir = this.stashDir(id);
     const manifest = JSON.parse(fs.readFileSync(path.join(sdir, 'manifest.json'), 'utf8')) as LoreStash;
     const restage: string[] = [];
+    const moves: Array<[string, string]> = [];
     for (const f of manifest.files) {
       const target = path.join(this.client.repoPath, f.path);
-      if (f.change.toUpperCase() === 'D') {
+      if (f.change === 'D') {
         fs.rmSync(target, { force: true }); // re-apply the deletion
       } else if (f.blob) {
         fs.mkdirSync(path.dirname(target), { recursive: true });
         fs.copyFileSync(path.join(sdir, 'blobs', f.blob), target);
+        if (f.change === 'R' && f.from) {
+          fs.rmSync(path.join(this.client.repoPath, f.from), { force: true });
+          moves.push([f.from, f.path]);
+        }
       }
       if (f.staged) restage.push(f.path);
+    }
+    // Recording a move stages it, so one that wasn't staged is unstaged again.
+    for (const [from, to] of moves) {
+      await this.client.stageMove(from, to);
+      if (!restage.includes(to)) await this.client.unstage([to]);
     }
     if (restage.length) await this.client.stage(restage);
     if (pop) this.remove(id);

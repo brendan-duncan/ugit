@@ -14,19 +14,12 @@ import UpdateNotification from './components/UpdateNotification';
 import { useAlert } from './contexts/AlertContext';
 import { useSettings } from './contexts/SettingsContext';
 import { getRecentRepos, addRecentRepo, setRecentRepos, getOpenTabs, setOpenTabs } from './utils/recentRepos';
-import { cloneLoreRepositoryStreaming, writeTempViewFile, resolveLoreBin, createLoreRepository, setLoreBinOverride, setLoreServerOverride } from './lore';
+import { cloneLoreRepository, resolveLoreBin, createLoreRepository, setLoreBinOverride, setLoreServerOverride } from './lore';
 import { CloneParams } from './components/CloneDialog';
 import { InitParams } from './components/InitRepositoryDialog';
 import { ipcRenderer } from 'electron';
 import fs from 'fs';
 import './App.css';
-
-// Parse a percentage from a Lore clone progress line, e.g. "Cloned 5/5 files (...)".
-function loreClonePct(line: string): number {
-  const m = line.match(/Cloned\s+(\d+)\/(\d+)\s+files/);
-  if (m) { const total = parseInt(m[2], 10); return total ? Math.round((parseInt(m[1], 10) / total) * 100) : 0; }
-  return 0;
-}
 
 const ACTIVE_TAB_KEY = 'ugit-active-tab-path';
 
@@ -541,15 +534,14 @@ function App(): React.ReactElement {
     setCloneProgress(prev => { const next = { ...prev }; delete next[tabId]; return next; });
     setTabs(prev => prev.map(tab => tab.id === tabId ? { ...tab, cloning: true, cloneError: null } : tab));
 
-    const viewPath = viewContent && viewContent.trim() ? writeTempViewFile(viewContent) : undefined;
-    cloneLoreRepositoryStreaming(
-      resolveLoreBin(), parentFolder, url, repoName, { view: viewPath, bare, useSharedStore },
-      (line) => setCloneProgress(prev => ({ ...prev, [tabId]: { stage: line, progress: loreClonePct(line) } })),
+    cloneLoreRepository(
+      resolveLoreBin(), parentFolder, url, repoName, { view: viewContent, bare, useSharedStore },
+      ({ stage, percent }) => setCloneProgress(prev => ({ ...prev, [tabId]: { stage, progress: percent } })),
     )
-      .then((result) => {
+      .then((localPath) => {
         setCloneProgress(prev => { const next = { ...prev }; delete next[tabId]; return next; });
-        setTabs(prev => prev.map(tab => tab.id === tabId ? { ...tab, cloning: false, cloneError: null, path: result.path } : tab));
-        const recent = addRecentRepo(result.path);
+        setTabs(prev => prev.map(tab => tab.id === tabId ? { ...tab, cloning: false, cloneError: null, path: localPath } : tab));
+        const recent = addRecentRepo(localPath);
         ipcRenderer.send('update-recent-repos', recent);
       })
       .catch((error: unknown) => {
@@ -710,6 +702,7 @@ function App(): React.ReactElement {
                     isActiveTab={tab.id === activeTabId}
                     onTabStatusChange={tabStatusHandlers[tab.id]}
                     refreshSignal={refreshSignal[tab.path] || 0}
+                    onOpenRepository={openRepository}
                   />
                 ) : (
                   <RepositoryView

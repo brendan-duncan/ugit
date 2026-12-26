@@ -21,7 +21,7 @@ function LocalServerDialog({ onClose, onError }: LocalServerDialogProps) {
   const { settings, updateSetting } = useSettings();
   const [dataFolder, setDataFolder] = useState<string>('');
   const [running, setRunning] = useState<boolean | null>(null);
-  const [busy, setBusy] = useState<boolean>(false);
+  const [busy, setBusy] = useState<false | 'start' | 'stop'>(false);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   useEffect(() => { if (settings) setDataFolder(settings.loreServerDataFolder || ''); }, [settings]);
@@ -52,7 +52,7 @@ function LocalServerDialog({ onClose, onError }: LocalServerDialogProps) {
 
   const start = async () => {
     if (!dataFolder.trim()) { onError?.('Choose a data folder first.'); return; }
-    setBusy(true);
+    setBusy('start');
     try {
       await updateSetting('loreServerDataFolder', dataFolder.trim());
       const res = await ipcRenderer.invoke('lore-server-start', dataFolder.trim(), resolveLoreServerBin());
@@ -63,7 +63,7 @@ function LocalServerDialog({ onClose, onError }: LocalServerDialogProps) {
   };
 
   const stop = async () => {
-    setBusy(true);
+    setBusy('stop');
     try {
       const res = await ipcRenderer.invoke('lore-server-stop', dataFolder.trim());
       if (!res.ok) onError?.(res.message || 'Failed to stop the server.');
@@ -111,16 +111,16 @@ function LocalServerDialog({ onClose, onError }: LocalServerDialogProps) {
           </div>
 
           <div className="dialog-field" style={{ display: 'flex', gap: 8 }}>
-            <button className="dialog-button dialog-button-primary" disabled={busy || running === true || !dataFolder.trim()} onClick={start}>
-              {busy ? 'Working…' : 'Start'}
+            <button className="dialog-button dialog-button-primary" disabled={!!busy || running === true || !dataFolder.trim()} onClick={start}>
+              {busy === 'start' ? 'Starting…' : 'Start'}
             </button>
-            <button className="dialog-button dialog-button-cancel" disabled={busy || running === false} onClick={stop}>
-              Stop
+            <button className="dialog-button dialog-button-cancel" disabled={!!busy || running === false} onClick={stop}>
+              {busy === 'stop' ? 'Saving data and stopping…' : 'Stop'}
             </button>
           </div>
           <small style={{ display: 'block', color: 'var(--text-secondary)', fontSize: '0.8rem' }}>
             ugit finds <code>loreserver</code> via the <strong>Lore Server Path</strong> in Settings, then
-            <code> LORE_SERVER_BIN</code>, <code>~/bin</code>, and <code>PATH</code>. Install it from
+            <code> LORE_SERVER_BIN</code>, the installer's folder, and <code>PATH</code>. Install it from
             Settings → Lore if it's missing.
           </small>
         </div>

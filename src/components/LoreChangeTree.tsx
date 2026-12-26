@@ -11,12 +11,15 @@ interface LoreChangeTreeProps {
   /** Right-click or the "…" button — parent shows a context menu (no inline action buttons). */
   onRowContextMenu: (e: React.MouseEvent, path: string, isDir: boolean, ordered: string[]) => void;
   lockedPaths: Set<string>;
+  /** Paths of files that can't be merged. */
+  unmergeablePaths: Set<string>;
 }
 
 interface Item { path: string; name: string; isDir: boolean; change?: LoreFileChange; children: Item[]; }
 
 const CODE_COLORS: Record<string, string> = {
   A: 'var(--success-color)', M: 'var(--accent-color)', D: 'var(--danger-color)',
+  R: 'var(--warning-color)', C: 'var(--success-color)',
 };
 function changeColor(code: string): string { return CODE_COLORS[code[0]?.toUpperCase()] || 'var(--text-secondary)'; }
 
@@ -61,7 +64,7 @@ function flatFiles(items: Item[]): string[] {
  * Hierarchical changed-files list with multi-select. Actions live in the right-click context
  * menu (and a hover "…" button) rather than inline buttons, so rows stay all about the items.
  */
-function LoreChangeTree({ changes, busy, selection, onRowClick, onRowContextMenu, lockedPaths }: LoreChangeTreeProps) {
+function LoreChangeTree({ changes, busy, selection, onRowClick, onRowContextMenu, lockedPaths, unmergeablePaths }: LoreChangeTreeProps) {
   const tree = useMemo(() => buildChangeTree(changes), [changes]);
   const ordered = useMemo(() => flatFiles(tree), [tree]);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
@@ -96,11 +99,12 @@ function LoreChangeTree({ changes, busy, selection, onRowClick, onRowContextMenu
         style={{ paddingLeft: 6 + depth * 14 }}
         onClick={(e) => onRowClick(e, item.path, ordered)}
         onContextMenu={(e) => onRowContextMenu(e, item.path, false, ordered)}
-        title={item.path}
+        title={ch.from ? `${item.path}\nmoved from ${ch.from}` : item.path}
       >
         <span className="lore-code" style={{ color: changeColor(ch.code) }}>{ch.code}</span>
         {lockedPaths.has(item.path) && <span title="Locked" style={{ color: 'var(--warning-color)' }}>🔒</span>}
-        <span className="lore-row-name">{item.name}</span>
+        <span className="lore-row-name">{item.name}{ch.from && <span className="lore-row-note"> ← {ch.from}</span>}</span>
+        {unmergeablePaths.has(item.path) && <span className="lore-row-note" title="Two people's changes to this file can't be merged, so lock it before editing">unmergeable</span>}
         {menuButton(item.path, false)}
       </div>
     );

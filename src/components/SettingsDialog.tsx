@@ -2,7 +2,8 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { ipcRenderer } from 'electron';
 import { useSettings } from '../contexts/SettingsContext';
 import { useAlert } from '../contexts/AlertContext';
-import { resolveLoreBin, resolveLoreServerBin, setLoreBinOverride, setLoreServerOverride } from '../lore';
+import { resolveLoreBin, resolveLoreServerBin, setLoreBinOverride, setLoreServerOverride, isLoreVersionTooOld, LORE_MIN_VERSION } from '../lore';
+import { LORE_INSTALL_EVENT } from '../hooks/useLore';
 import './Dialog.css';
 import CustomActionsEditor from './CustomActionsEditor';
 import './SettingsDialog.css';
@@ -12,7 +13,7 @@ interface SettingsDialogProps {
 }
 
 export function SettingsDialog({ onClose }: SettingsDialogProps) {
-  const { showConfirm } = useAlert();
+  const { showAlert, showConfirm } = useAlert();
   const { settings, loadingSettings, settingsError, updateSetting, resetSettings } = useSettings();
   const [localRefreshTime, setLocalRefreshTime] = useState<number>(5);
   const [lockedBranchPatterns, setLockedBranchPatterns] = useState<string>('');
@@ -45,14 +46,21 @@ export function SettingsDialog({ onClose }: SettingsDialogProps) {
 
   const installLore = async () => {
     setInstalling(true);
+    // Open Lore tabs keep the CLI running to receive events; Windows can't replace it meanwhile.
+    window.dispatchEvent(new CustomEvent(LORE_INSTALL_EVENT, { detail: { installing: true } }));
+    await new Promise(r => setTimeout(r, 500));
     try {
       const res = await ipcRenderer.invoke('lore-install');
       await runDetect();
-      showConfirm(res.ok ? 'Lore installed. You may need to restart ugit if the binaries still aren\'t found.' : `Install failed:\n\n${res.output}`, 'Install Lore');
+      showAlert(res.ok ? 'Lore installed. You may need to restart ugit if the binaries still aren\'t found.' : `Install failed:\n\n${res.output}`, 'Install Lore');
     } catch (err) {
-      showConfirm(err instanceof Error ? err.message : String(err), 'Install Lore');
-    } finally { setInstalling(false); }
+      showAlert(err instanceof Error ? err.message : String(err), 'Install Lore');
+    } finally {
+      window.dispatchEvent(new CustomEvent(LORE_INSTALL_EVENT, { detail: { installing: false } }));
+      setInstalling(false);
+    }
   };
+  const loreOutdated = isLoreVersionTooOld(detect?.loreVersion) || isLoreVersionTooOld(detect?.serverVersion);
 
   // Update local state when settings load
   React.useEffect(() => {
@@ -363,20 +371,21 @@ export function SettingsDialog({ onClose }: SettingsDialogProps) {
                 <span>
                   <strong>lore CLI:</strong>{' '}
                   {detect == null ? 'checking…' : detect.loreVersion
-                    ? <span className="detect-ok">{detect.loreVersion}</span>
+                    ? <span className={isLoreVersionTooOld(detect.loreVersion) ? 'detect-missing' : 'detect-ok'}>{detect.loreVersion}</span>
                     : <span className="detect-missing">not found</span>}
                 </span>
                 <span>
                   <strong>loreserver:</strong>{' '}
                   {detect == null ? 'checking…' : detect.serverVersion
-                    ? <span className="detect-ok">{detect.serverVersion}</span>
+                    ? <span className={isLoreVersionTooOld(detect.serverVersion) ? 'detect-missing' : 'detect-ok'}>{detect.serverVersion}</span>
                     : <span className="detect-missing">not found</span>}
                 </span>
                 <button type="button" className="button-secondary" disabled={installing} onClick={installLore}>
-                  {installing ? 'Installing…' : (detect && detect.loreVersion ? 'Reinstall Lore' : 'Install Lore')}
+                  {installing ? 'Installing…' : (!detect?.loreVersion ? 'Install Lore' : loreOutdated ? 'Update Lore' : 'Reinstall Lore')}
                 </button>
               </div>
-              <small>Install runs Epic's official installer for your platform (downloads <code>lore</code> + <code>loreserver</code> onto your PATH).</small>
+              {loreOutdated && <small className="detect-missing">ugit needs Lore {LORE_MIN_VERSION} or newer. Back up a local server's data folder before updating the server.</small>}
+              <small>Install runs Epic's official installer for your platform (downloads the latest <code>lore</code> + <code>loreserver</code> onto your PATH).</small>
             </div>
 
             <div className="setting-group">
@@ -389,7 +398,7 @@ export function SettingsDialog({ onClose }: SettingsDialogProps) {
                 onBlur={runDetect}
                 placeholder="Auto-detect (LORE_BIN, ~/bin, PATH)"
               />
-              <small>Full path to the <code>lore</code> binary. Leave blank to auto-detect via <code>LORE_BIN</code>, then <code>~/bin</code>, then <code>PATH</code>.</small>
+              <small>Full path to the <code>lore</code> binary. Leave blank to auto-detect via <code>LORE_BIN</code>, then the installer's folder, then <code>PATH</code>.</small>
             </div>
 
             <div className="setting-group">
