@@ -1,3 +1,40 @@
+## v1.14.0
+
+### New Features
+
+* Lore repositories now need Lore 0.16.0 or newer. Settings → Lore shows when the
+  installed version is too old and can update it.
+* Lore repositories update by themselves when someone pushes, locks a file or adds a
+  branch. Recent Activity in the repository menu lists what happened.
+* Blame for Lore files, in the Files view.
+* Changing a file that can't be merged now prompts you to lock it. The file types can
+  be set for the whole repository.
+* Moved files can be staged as a move in Lore repositories, which keeps their history.
+* Added an option to ignore whitespace in Lore diffs.
+* Lore repositories can be renamed, and a working copy that uses a shared store can be
+  cloned with its local changes.
+* You can log in to and out of a Lore server from the repository menu.
+* Committing to a Lore repository shows what was committed and how much was stored.
+
+### Changes
+
+* Changing a Lore sparse view now takes effect right away, instead of at the next sync.
+* Branches that are only on the Lore server are listed in the sidebar.
+* The Lore revision graph includes revisions that were merged in.
+
+### Bug Fixes
+
+* Fixed checking out a file from the Lore Files view discarding local edits.
+* Fixed stopping the local Lore server on Windows losing recent pushes.
+* Fixed Install Lore not installing the Lore server.
+* Fixed Lore links, renamed files and server branches not showing with Lore 0.16.
+* Fixed files that conflict between branches being shown as copied in Lore branch
+  comparisons.
+* Fixed `lores://` addresses not being recognized when cloning.
+* Fixed Lore actions that ask for text, such as Find Revision, doing nothing.
+* Fixed the Lore path in Settings being ignored until the repository was refreshed.
+* Fixed the buttons in alert and confirmation dialogs not matching the theme.
+
 ## v1.13.0
 
 ### New Features
